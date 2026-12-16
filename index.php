@@ -158,29 +158,6 @@ if ($saveddraft !== null):
 </div>
 <?php endif; ?>
 
-<style>
-.cg-tree, .cg-tree ul { list-style: none; padding-left: 18px; margin: 0; }
-.cg-tree { padding-left: 4px; }
-.cg-node-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 4px; }
-.cg-node-row:hover { background: #f4f6f9; }
-.cg-toggle { width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; border: 1px solid #d0d7de; border-radius: 4px; background: #fff; font-size: 11px; user-select: none; }
-.cg-toggle.empty { visibility: hidden; }
-.cg-folder-name { cursor: pointer; font-weight: 500; flex: 1; }
-.cg-sel-card { border: 1px solid #cfd8e3; border-radius: 6px; margin-bottom: 10px; background: #fff; }
-.cg-sel-header { background: #f0f4f8; padding: 8px 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid #dce3ec; }
-.cg-mod-card { border: 1px solid #e3e8ee; border-radius: 5px; margin: 8px 12px; background: #fafbfd; }
-.cg-mod-header { padding: 6px 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.cg-act-list { padding: 6px 14px 10px 30px; border-top: 1px solid #eceff3; background: #fff; }
-.cg-act-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
-.cg-extra-box { margin: 8px 12px; padding: 10px 12px; border: 1px solid #f0ad4e; background: #fffaf0; border-radius: 5px; }
-.cg-badge { font-size: 11px; padding: 2px 6px; border-radius: 4px; min-width: 90px; text-align: center; }
-.cg-badge-video, .cg-badge-audio { background: #e3f2fd; color: #0d47a1; }
-.cg-badge-dispensa, .cg-badge-slides, .cg-badge-pdf { background: #fff3e0; color: #e65100; }
-.cg-badge-h5p { background: #e8f5e9; color: #1b5e20; }
-.cg-badge-image, .cg-badge-archive, .cg-badge-text, .cg-badge-other, .cg-badge-subtitle { background: #ede7f6; color: #4527a0; }
-.cg-progress-wrap { height: 10px; background: #e9ecef; border-radius: 5px; overflow: hidden; margin-top: 4px; }
-.cg-progress-bar { height: 100%; background: #0d6efd; transition: width 0.3s ease; }
-</style>
 
 <form method="post" id="cg-form">
     <input type="hidden" name="sesskey" value="<?php echo sesskey(); ?>">

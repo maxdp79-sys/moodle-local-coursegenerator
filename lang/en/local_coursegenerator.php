@@ -45,3 +45,15 @@ $string['llm_model'] = 'LLM model (optional)';
 $string['llm_model_desc'] = 'Model identifier (e.g. gpt-4o-mini, gemini-2.5-flash, claude-haiku-4-5, llama3.1). Leave empty for provider default.';
 $string['llm_apikey'] = 'LLM API key';
 $string['llm_apikey_desc'] = 'API key for the selected external LLM provider (stored in Moodle configuration; not needed for Moodle core_ai or unauthenticated local endpoints).';
+
+$string['privacy:metadata'] = 'The Course Generator plugin does not store personal user data permanently outside of job execution logs and work-in-progress configuration drafts.';
+$string['privacy:metadata:local_coursegenerator_jobs'] = 'Information about course generation and update jobs requested by users.';
+$string['privacy:metadata:local_coursegenerator_jobs:userid'] = 'The ID of the user who requested the course generation/update.';
+$string['privacy:metadata:local_coursegenerator_jobs:coursename'] = 'The name of the course being generated or updated.';
+$string['privacy:metadata:local_coursegenerator_jobs:status'] = 'The status of the generation job (pending, processing, completed, error).';
+$string['privacy:metadata:local_coursegenerator_jobs:timecreated'] = 'The timestamp when the job was created.';
+$string['privacy:metadata:preference:local_coursegenerator_draft'] = 'Temporary work-in-progress course configuration draft saved by the user.';
+$string['privacy:metadata:external:ai'] = 'External AI Service';
+$string['privacy:metadata:external:ai:text'] = 'Course topics, subfolder titles, and handout text excerpts sent to external AI providers (OpenAI, Gemini, Anthropic, or Moodle core_ai) when AI module title generation is explicitly enabled by the administrator.';
+$string['privacy:metadata:external:ai:excerpts'] = 'Handout PDF first-line excerpts sent to AI providers for smart title generation.';
+$string['privacy:metadata:external:ai:desc'] = 'When AI title generation is enabled in settings, module summaries and handout text excerpts are sent to the configured AI provider to generate descriptive module titles.';

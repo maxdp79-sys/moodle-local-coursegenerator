@@ -45,3 +45,15 @@ $string['llm_model'] = 'Modello LLM (opzionale)';
 $string['llm_model_desc'] = 'Nome del modello (es. gpt-4o-mini, gemini-2.5-flash, claude-haiku-4-5, llama3.1). Lascia vuoto per il modello predefinito.';
 $string['llm_apikey'] = 'API Key LLM';
 $string['llm_apikey_desc'] = 'Chiave API del provider selezionato (salvata nella configurazione Moodle; non necessaria con Moodle core_ai o endpoint locali senza autenticazione).';
+
+$string['privacy:metadata'] = 'Il plugin Course Generator non memorizza dati personali al di fuori dei log di esecuzione dei job e delle bozze temporanee di configurazione.';
+$string['privacy:metadata:local_coursegenerator_jobs'] = 'Informazioni sui job di creazione e aggiornamento corsi avviati dagli utenti.';
+$string['privacy:metadata:local_coursegenerator_jobs:userid'] = 'ID dell\'utente che ha richiesto la generazione o l\'aggiornamento del corso.';
+$string['privacy:metadata:local_coursegenerator_jobs:coursename'] = 'Nome del corso in fase di creazione o aggiornamento.';
+$string['privacy:metadata:local_coursegenerator_jobs:status'] = 'Stato del job (pending, processing, completed, error).';
+$string['privacy:metadata:local_coursegenerator_jobs:timecreated'] = 'Timestamp di creazione del job.';
+$string['privacy:metadata:preference:local_coursegenerator_draft'] = 'Bozza temporanea di configurazione del corso salvata dall\'utente.';
+$string['privacy:metadata:external:ai'] = 'Servizio AI Esterno';
+$string['privacy:metadata:external:ai:text'] = 'Argomenti dei corsi, titoli delle cartelle ed estratti di testo delle dispense inviati a provider AI esterni (OpenAI, Gemini, Anthropic o Moodle core_ai) quando la generazione automatica dei titoli tramite AI è abilitata esplicitamente dall\'amministratore.';
+$string['privacy:metadata:external:ai:excerpts'] = 'Estratti delle prime righe delle dispense PDF inviati ai provider AI per la generazione intelligente dei titoli.';
+$string['privacy:metadata:external:ai:desc'] = 'Quando la generazione dei titoli tramite AI è abilitata nelle impostazioni, i riassunti dei moduli e gli estratti di testo delle dispense vengono inviati al provider AI configurato per generare titoli dei moduli descrittivi.';
