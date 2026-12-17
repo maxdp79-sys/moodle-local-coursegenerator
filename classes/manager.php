@@ -410,6 +410,9 @@ class local_coursegenerator_manager {
      * Format a clean module title from a folder name.
      */
     private static function format_module_title(string $foldername): string {
+        if (preg_match('/^0*(\d+)$/', $foldername)) {
+            return 'Modulo ' . (int)$foldername;
+        }
         if (preg_match('/^modulo\s*0*(\d+)(.*)$/i', $foldername, $m)) {
             $rest = trim(str_replace('_', ' ', $m[2]));
             return 'Modulo ' . (int)$m[1] . ($rest !== '' ? ' ' . $rest : '');
@@ -464,21 +467,19 @@ class local_coursegenerator_manager {
      * Classify whether a filename matches the standard naming conventions (including multilingual synonyms).
      * Returns ['role' => 'video'|'dispensa'|'slides'|'h5p'|'extra', 'category' => ...].
      */
-    private static function classify_standard_file(string $filename): array {
+        private static function classify_standard_file(string $filename): array {
         $lower = strtolower($filename);
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
         $base = strtolower(pathinfo($filename, PATHINFO_FILENAME));
 
         $videonames = ['video', 'lesson', 'lezione', 'lecture', 'clase', 'cours', 'clip', 'multimedia'];
         $dispensanames = [
-            // Italian variants (excluding 'lezione.pdf' which is handled separately as unused/extra).
             'dispensa', 'dispense', 'appunti', 'riassunto', 'riassunti', 'sintesi',
             'scheda', 'schede', 'scheda_didattica', 'schede_didattiche',
             'spiegazione', 'spiegazioni', 'manuale', 'manuali', 'guida',
             'compendio', 'teoria', 'approfondimento', 'approfondimenti',
             'fascicolo', 'materiale', 'materiale_didattico', 'lettura', 'letture',
             'note', 'testo', 'lezione_scritta', 'testo_lezione',
-            // English, French, Spanish variants.
             'handout', 'handouts', 'notes', 'workbook', 'manual', 'dossier',
             'brochure', 'booklet', 'guia', 'ficha', 'fichas', 'polycopie',
             'support', 'summary', 'resumen', 'resume', 'reading', 'readings',
@@ -493,9 +494,17 @@ class local_coursegenerator_manager {
             'verifica', 'assessment', 'prova',
         ];
 
-        // Ignored/non-standard by default: lezione.pdf, subtitles, scripts, images, archives, non-standard videos.
+        $matches_any = function(string $b, array $names): bool {
+            foreach ($names as $n) {
+                if ($b === $n || preg_match('/(^|[_-])' . preg_quote($n, '/') . '([_-]|$)/i', $b)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         if (in_array($ext, ['mp4', 'mov', 'avi', 'webm', 'mkv', 'm4v'], true)) {
-            if (in_array($base, $videonames, true)) {
+            if ($matches_any($base, $videonames)) {
                 return ['standard' => true, 'role' => 'video'];
             }
             return ['standard' => false, 'role' => 'extra_video'];
@@ -505,18 +514,17 @@ class local_coursegenerator_manager {
             if ($lower === 'lezione.pdf') {
                 return ['standard' => false, 'role' => 'extra_pdf_lezione'];
             }
-            if (in_array($base, $dispensanames, true)) {
+            if ($matches_any($base, $dispensanames)) {
                 return ['standard' => true, 'role' => 'dispensa'];
             }
-            if (in_array($base, $slidesnames, true)) {
+            if ($matches_any($base, $slidesnames)) {
                 return ['standard' => true, 'role' => 'slides'];
             }
-            // Extra PDF (e.g. "Esercizi fine modulo.pdf", topic-named dispensa).
             return ['standard' => false, 'role' => 'extra_pdf'];
         }
 
         if ($ext === 'h5p') {
-            if (in_array($base, $testnames, true)) {
+            if ($matches_any($base, $testnames)) {
                 return ['standard' => true, 'role' => 'h5p'];
             }
             return ['standard' => false, 'role' => 'extra_h5p'];
