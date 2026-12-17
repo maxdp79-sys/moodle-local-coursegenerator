@@ -1626,7 +1626,33 @@ if ($saveddraft !== null):
         }
         selectedPlan.forEach(function(subj, sIdx) {
             const card = document.createElement('div');
-            card.className = 'cg-sel-card';
+            card.className = 'cg-sel-card shadow-sm mb-2 p-2 border rounded bg-white';
+            card.setAttribute('draggable', 'true');
+            card.dataset.index = sIdx;
+            card.addEventListener('dragstart', function(e) {
+                e.dataTransfer.setData('text/plain', sIdx);
+                card.style.opacity = '0.4';
+            });
+            card.addEventListener('dragend', function(e) {
+                card.style.opacity = '1';
+            });
+            card.addEventListener('dragover', function(e) {
+                e.preventDefault();
+                card.style.borderColor = '#007bff';
+            });
+            card.addEventListener('dragleave', function(e) {
+                card.style.borderColor = '#ccc';
+            });
+            card.addEventListener('drop', function(e) {
+                e.preventDefault();
+                const fromIdx = parseInt(e.dataTransfer.getData('text/plain'), 10);
+                const toIdx = sIdx;
+                if (!isNaN(fromIdx) && fromIdx !== toIdx) {
+                    const moved = selectedPlan.splice(fromIdx, 1)[0];
+                    selectedPlan.splice(toIdx, 0, moved);
+                    renderSelectedPlan();
+                }
+            });
 
             const header = document.createElement('div');
             header.className = 'cg-sel-header';
