@@ -31,7 +31,7 @@ function xmldb_local_coursegenerator_upgrade($oldversion) {
 
     if ($oldversion < 2026120510) {
         if (!get_config('local_coursegenerator', 'repopath')) {
-            set_config('repopath', '/var/moodledata/repository/amcr', 'local_coursegenerator');
+            set_config('repopath', $CFG->dataroot . '/repository/amcr', 'local_coursegenerator');
         }
         if (!get_config('local_coursegenerator', 'category')) {
             $maincategory = $DB->get_record('course_categories', ['parent' => 0]);

@@ -37,7 +37,7 @@ $PAGE->set_heading(get_string('pluginname', 'local_coursegenerator'));
 
 $repopath = get_config('local_coursegenerator', 'repopath');
 if (empty($repopath)) {
-    $repopath = '/var/moodledata/repository/amcr';
+    $repopath = $CFG->dataroot . '/repository/amcr';
 }
 
 $repoid = local_coursegenerator_manager::find_repository_id($repopath);
