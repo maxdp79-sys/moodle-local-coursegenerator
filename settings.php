@@ -44,7 +44,7 @@ if ($hassiteconfig) {
             'local_coursegenerator/repopath',
             get_string('repository_path', 'local_coursegenerator'),
             get_string('repository_path_desc', 'local_coursegenerator'),
-            $CFG->dataroot . '/repository/amcr',
+            $CFG->dataroot . '/repository',
             PARAM_PATH
         ));
 

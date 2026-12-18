@@ -38,7 +38,7 @@ $forcerescan = optional_param('force', 0, PARAM_INT) === 1;
 
 $repopath = get_config('local_coursegenerator', 'repopath');
 if (empty($repopath)) {
-    $repopath = $CFG->dataroot . '/repository/amcr';
+    $repopath = $CFG->dataroot . '/repository';
 }
 
 header('Content-Type: application/json; charset=utf-8');
