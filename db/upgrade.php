@@ -25,7 +25,7 @@
 defined('MOODLE_INTERNAL') || die();
 
 function xmldb_local_coursegenerator_upgrade($oldversion) {
-    global $DB;
+    global $DB, $CFG;
 
     $dbman = $DB->get_manager();
 
@@ -80,6 +80,13 @@ function xmldb_local_coursegenerator_upgrade($oldversion) {
         }
 
         upgrade_plugin_savepoint(true, 2026121001, 'local', 'coursegenerator');
+    }
+
+    if ($oldversion < 2026121901) {
+        if (get_config('local_coursegenerator', 'cleanupdays') === false) {
+            set_config('cleanupdays', 14, 'local_coursegenerator');
+        }
+        upgrade_plugin_savepoint(true, 2026121901, 'local', 'coursegenerator');
     }
 
     return true;

@@ -227,6 +227,7 @@ if ($saveddraft !== null):
                                     </option>
                                 <?php endforeach; ?>
                             </select>
+                            <button type="button" id="cg-quick-diff-btn" class="btn btn-info text-nowrap" disabled title="Scansiona il repository e prepara solo i moduli/file nuovi o mancanti rispetto a questo corso">⚡ Aggiornamento rapido (novità)</button>
                             <a href="#" id="cg-target-course-backup" target="_blank" rel="noopener" class="btn btn-warning text-nowrap disabled" aria-disabled="true" tabindex="-1" title="Seleziona prima un corso per aprire la procedura di backup di Moodle">Effettua backup del corso ↗</a>
                         </div>
                         <small class="form-text text-muted" id="cg-target-course-info">Selezionando un corso vedrai qui sotto la sua struttura attuale (sezioni, moduli e attività già presenti).</small>
@@ -350,7 +351,10 @@ if ($saveddraft !== null):
         <div class="card-body">
             <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap">
                 <h4 class="card-title text-primary mb-0">4. Elementi Selezionati (Modalità Manuale e Anteprima Finale)</h4>
-                <span class="badge badge-primary bg-primary text-white" id="cg-selected-summary">0 materie</span>
+                <div class="d-flex align-items-center" style="gap: 8px;">
+                    <button type="button" class="btn btn-sm btn-outline-danger" id="cg-clear-plan-btn" style="display:none;">✕ Pulisci selezione (Annulla tutto)</button>
+                    <span class="badge badge-primary bg-primary text-white" id="cg-selected-summary">0 materie</span>
+                </div>
             </div>
             <p class="text-muted small mb-2">Puoi modificare liberamente i nomi di materia e moduli; espandendo un modulo con <strong>▶</strong> accedi alla <strong>Modalità Manuale</strong> per cambiare componente Moodle, link/incorporamento o titolo su ogni singolo file.</p>
             <div id="cg-selected-container" class="p-2 border rounded bg-light" style="min-height: 80px;">
@@ -413,6 +417,8 @@ if ($saveddraft !== null):
     const updateFields = document.getElementById('cg-update-fields');
     const targetCourseSelect = document.getElementById('cg-target-course');
     const targetCourseBackupBtn = document.getElementById('cg-target-course-backup');
+    const quickDiffBtn = document.getElementById('cg-quick-diff-btn');
+    const clearPlanBtn = document.getElementById('cg-clear-plan-btn');
     const courseFilterInput = document.getElementById('cg-course-filter');
     const targetCourseInfo = document.getElementById('cg-target-course-info');
     const existingCourseBox = document.getElementById('cg-existing-course-box');
@@ -440,6 +446,32 @@ if ($saveddraft !== null):
     const draftBanner = document.getElementById('cg-draft-banner');
 
     let pollTimer = null;
+    let dragState = null;
+
+    function syncTreeSelectionButtons() {
+        if (!treeEl) return;
+        const sm = getScanMode();
+        treeEl.querySelectorAll('.cg-add-btn').forEach(function(btn) {
+            const rel = btn.getAttribute('data-relpath') || '';
+            const isSelected = (sm === 'standard') && selectedPlan.some(function(s) {
+                return s.source_relpath === rel || s.relpath === rel;
+            });
+            if (isSelected) {
+                btn.textContent = '✓ Selezionato';
+                btn.classList.remove('btn-outline-primary');
+                btn.classList.add('btn-success');
+                btn.title = 'Clicca di nuovo per deselezionare e rimuovere questa cartella';
+            } else {
+                btn.textContent = (sm === 'discovery') ? '+ Analizza' : '+ Seleziona';
+                btn.classList.remove('btn-success');
+                btn.classList.add('btn-outline-primary');
+                btn.title = '';
+            }
+        });
+        if (clearPlanBtn) {
+            clearPlanBtn.style.display = selectedPlan.length > 0 ? '' : 'none';
+        }
+    }
 
     function escHtml(str) {
         return String(str)
@@ -491,12 +523,62 @@ if ($saveddraft !== null):
             treeActionLabel.textContent = (sm === 'discovery')
                 ? '+ Analizza (Discovery)'
                 : '+ Seleziona (Standard)';
+            syncTreeSelectionButtons();
         });
     });
 
+    if (clearPlanBtn) {
+        clearPlanBtn.addEventListener('click', function() {
+            selectedPlan = [];
+            if (discoveryPanel) discoveryPanel.style.display = 'none';
+            renderSelectedPlan();
+            syncTreeSelectionButtons();
+        });
+    }
+
+    if (quickDiffBtn) {
+        quickDiffBtn.addEventListener('click', async function() {
+            const cid = targetCourseSelect ? (parseInt(targetCourseSelect.value, 10) || 0) : 0;
+            if (cid <= 0) {
+                alert('Seleziona prima un corso esistente.');
+                return;
+            }
+            const explicitPaths = selectedPlan.map(s => s.source_relpath || s.relpath).filter(Boolean);
+            quickDiffBtn.disabled = true;
+            const origText = quickDiffBtn.textContent;
+            quickDiffBtn.textContent = 'Analisi novità…';
+            try {
+                const resp = await fetchJson({
+                    action: 'diffcourse',
+                    courseid: cid,
+                    paths_json: JSON.stringify(explicitPaths)
+                });
+                if (!resp.ok) {
+                    alert(resp.error || 'Impossibile confrontare il corso con il repository.');
+                } else if (!resp.subjects || resp.subjects.length === 0) {
+                    alert('Nessun contenuto nuovo o mancante rilevato! Scansionate: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' risorse già presenti).');
+                } else {
+                    selectedPlan = [];
+                    addInspectedStandardFolder({
+                        relpath: (resp.scanned_paths || [])[0] || '',
+                        subjects: resp.subjects
+                    });
+                    alert('Rilevati ' + (resp.new_activities_count || 0) + ' nuovi elementi da aggiungere (' + (resp.skipped_existing_count || 0) + ' già presenti saltati). Controlla gli elementi qui sotto e avvia l\'aggiornamento.');
+                }
+            } catch (err) {
+                alert('Errore di rete durante l\'aggiornamento rapido.');
+            }
+            quickDiffBtn.textContent = origText;
+            quickDiffBtn.disabled = false;
+        });
+    }
+
     function updateTargetBackupBtn(courseId, explicitUrl) {
-        if (!targetCourseBackupBtn) return;
         const cid = parseInt(courseId, 10) || 0;
+        if (quickDiffBtn) {
+            quickDiffBtn.disabled = (cid <= 0);
+        }
+        if (!targetCourseBackupBtn) return;
         if (cid > 0) {
             const url = explicitUrl || (backupBaseUrl + (backupBaseUrl.indexOf('?') === -1 ? '?id=' : '&id=') + cid);
             targetCourseBackupBtn.href = url;
@@ -691,6 +773,10 @@ if ($saveddraft !== null):
             left.appendChild(countSpan);
 
             const isExactSecOnly = !!(activeUpdateTarget && activeUpdateTarget.type === 'section' && activeUpdateTarget.secnum === sec.sectionnum);
+            const secRight = document.createElement('div');
+            secRight.className = 'd-flex align-items-center';
+            secRight.style.gap = '6px';
+
             const pickSecBtn = document.createElement('button');
             pickSecBtn.type = 'button';
             pickSecBtn.className = isExactSecOnly ? 'btn btn-sm btn-light font-weight-bold text-success' : (isSecActive ? 'btn btn-sm btn-outline-light' : 'btn btn-sm btn-outline-primary');
@@ -705,9 +791,47 @@ if ($saveddraft !== null):
                     label: 'Sezione "' + sec.name + '" (nuovi moduli dentro questa sezione)'
                 });
             };
+            secRight.appendChild(pickSecBtn);
+
+            if (sec.sectionnum > 0) {
+                const delSecBtn = document.createElement('button');
+                delSecBtn.type = 'button';
+                delSecBtn.className = isSecActive ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-outline-danger';
+                delSecBtn.textContent = '🗑 Elimina';
+                delSecBtn.title = 'Elimina definitivamente questa materia/sezione dal corso';
+                delSecBtn.onclick = async function() {
+                    if (!confirm('ATTENZIONE: vuoi eliminare definitivamente la sezione "' + sec.name + '" e tutti i suoi moduli/attività (' + (sec.total_activities || 0) + ') dal corso? Questa azione non può essere annullata.')) {
+                        return;
+                    }
+                    delSecBtn.disabled = true;
+                    delSecBtn.textContent = 'Eliminazione…';
+                    try {
+                        const resp = await fetchJson({
+                            action: 'deletecoursetarget',
+                            courseid: targetCourseStructure.course.id,
+                            targettype: 'section',
+                            targetid: sec.sectionid
+                        });
+                        if (resp.ok && resp.structure) {
+                            targetCourseStructure = resp.structure;
+                            if (activeUpdateTarget && activeUpdateTarget.secnum === sec.sectionnum) {
+                                activeUpdateTarget = null;
+                                updateActiveTargetBanner();
+                            }
+                            renderExistingCourseTree();
+                            renderSelectedPlan();
+                        } else {
+                            alert(resp.error || 'Impossibile eliminare la sezione.');
+                        }
+                    } catch (err) {
+                        alert('Errore di rete durante l\'eliminazione.');
+                    }
+                };
+                secRight.appendChild(delSecBtn);
+            }
 
             secHead.appendChild(left);
-            secHead.appendChild(pickSecBtn);
+            secHead.appendChild(secRight);
             secCard.appendChild(secHead);
 
             if (isSecExpanded) {
@@ -783,6 +907,10 @@ if ($saveddraft !== null):
                         sLeft.appendChild(sExpBtn);
                         sLeft.appendChild(sTitle);
 
+                        const subRight = document.createElement('div');
+                        subRight.className = 'd-flex align-items-center';
+                        subRight.style.gap = '6px';
+
                         const pickSubBtn = document.createElement('button');
                         pickSubBtn.type = 'button';
                         pickSubBtn.className = isExactSubOnly ? 'btn btn-sm btn-light text-success font-weight-bold' : (isSubActive ? 'btn btn-sm btn-outline-light' : 'btn btn-sm btn-outline-success');
@@ -796,9 +924,45 @@ if ($saveddraft !== null):
                                 label: 'Sezione "' + sec.name + '" → Modulo "' + sub.name + '"'
                             });
                         };
+                        subRight.appendChild(pickSubBtn);
+
+                        const delSubBtn = document.createElement('button');
+                        delSubBtn.type = 'button';
+                        delSubBtn.className = isSubActive ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-outline-danger';
+                        delSubBtn.textContent = '🗑';
+                        delSubBtn.title = 'Elimina definitivamente questo modulo dal corso';
+                        delSubBtn.onclick = async function() {
+                            if (!confirm('ATTENZIONE: vuoi eliminare definitivamente il modulo "' + sub.name + '" (' + (sub.activities ? sub.activities.length : 0) + ' attività) dal corso?')) {
+                                return;
+                            }
+                            delSubBtn.disabled = true;
+                            delSubBtn.textContent = '…';
+                            try {
+                                const resp = await fetchJson({
+                                    action: 'deletecoursetarget',
+                                    courseid: targetCourseStructure.course.id,
+                                    targettype: 'subsection',
+                                    targetid: sub.cmid
+                                });
+                                if (resp.ok && resp.structure) {
+                                    targetCourseStructure = resp.structure;
+                                    if (activeUpdateTarget && activeUpdateTarget.modsecnum === sub.sectionnum) {
+                                        activeUpdateTarget = null;
+                                        updateActiveTargetBanner();
+                                    }
+                                    renderExistingCourseTree();
+                                    renderSelectedPlan();
+                                } else {
+                                    alert(resp.error || 'Impossibile eliminare il modulo.');
+                                }
+                            } catch (err) {
+                                alert('Errore di rete durante l\'eliminazione.');
+                            }
+                        };
+                        subRight.appendChild(delSubBtn);
 
                         subHead.appendChild(sLeft);
-                        subHead.appendChild(pickSubBtn);
+                        subHead.appendChild(subRight);
                         subBox.appendChild(subHead);
 
                         if (isSubExpanded) {
@@ -1056,6 +1220,7 @@ if ($saveddraft !== null):
             }
             selectedPlan = Array.isArray(d.selectedPlan) ? d.selectedPlan : [];
             renderSelectedPlan();
+            syncTreeSelectionButtons();
             if (draftBanner) draftBanner.style.display = 'none';
         });
     }
@@ -1067,7 +1232,7 @@ if ($saveddraft !== null):
         });
     }
 
-    // Repository lazy tree interactions.
+    // Repository lazy tree interactions (1-click toggle in Standard mode).
     if (treeEl) {
         treeEl.addEventListener('click', async function(e) {
             const addBtn = e.target.closest('.cg-add-btn');
@@ -1075,6 +1240,20 @@ if ($saveddraft !== null):
                 const relpath = addBtn.getAttribute('data-relpath');
                 const force = (forceRescanChk && forceRescanChk.checked) ? 1 : 0;
                 const sm = getScanMode();
+
+                if (sm === 'standard') {
+                    const already = selectedPlan.some(function(s) {
+                        return s.source_relpath === relpath || s.relpath === relpath;
+                    });
+                    if (already) {
+                        selectedPlan = selectedPlan.filter(function(s) {
+                            return s.source_relpath !== relpath && s.relpath !== relpath;
+                        });
+                        renderSelectedPlan();
+                        syncTreeSelectionButtons();
+                        return;
+                    }
+                }
 
                 addBtn.disabled = true;
                 addBtn.textContent = 'Scansione...';
@@ -1086,15 +1265,13 @@ if ($saveddraft !== null):
                             addBtn.textContent = 'Analizzato ✓';
                         } else {
                             alert(resp.error || 'Impossibile analizzare la cartella');
-                            addBtn.textContent = '+ Seleziona';
+                            addBtn.textContent = '+ Analizza';
                         }
                     } else {
                         const resp = await fetchJson({ action: 'inspect', path: relpath, force: force });
                         if (resp.ok && resp.data) {
                             addInspectedStandardFolder(resp.data);
-                            addBtn.textContent = 'Aggiunto ✓';
-                            addBtn.classList.remove('btn-outline-primary');
-                            addBtn.classList.add('btn-success');
+                            syncTreeSelectionButtons();
                         } else {
                             alert(resp.error || 'Impossibile leggere la cartella');
                             addBtn.textContent = '+ Seleziona';
@@ -1138,6 +1315,7 @@ if ($saveddraft !== null):
                         li.appendChild(subUl);
                         li.setAttribute('data-loaded', '1');
                         toggleBtn.textContent = '▼';
+                        syncTreeSelectionButtons();
                     } else {
                         toggleBtn.textContent = '▶';
                     }
@@ -1299,92 +1477,135 @@ if ($saveddraft !== null):
         });
     }
 
+    function sortModuleActivities(mod) {
+        if (!mod || !Array.isArray(mod.activities)) return;
+        const typeRank = { video: 10, audio: 10, dispensa: 20, slides: 30, pdf: 40, image: 40, text: 40, archive: 40, other: 40, h5p: 90 };
+        const modRel = String(mod.relpath || '').replace(/\/+$/, '');
+        mod.activities.forEach(function(a, idx) { a._origIdx = idx; });
+        mod.activities.sort(function(a, b) {
+            const da = String(a.dir_relpath || '').replace(/\/+$/, '');
+            const db = String(b.dir_relpath || '').replace(/\/+$/, '');
+            const aRoot = (!da || da === modRel);
+            const bRoot = (!db || db === modRel);
+            if (aRoot !== bRoot) {
+                return aRoot ? 1 : -1;
+            }
+            if (da !== db) {
+                return da.localeCompare(db, undefined, { numeric: true, sensitivity: 'base' });
+            }
+            const ra = typeRank[a.type] || 50;
+            const rb = typeRank[b.type] || 50;
+            if (ra !== rb) return ra - rb;
+            return (a._origIdx || 0) - (b._origIdx || 0);
+        });
+    }
+
     function addInspectedStandardFolder(data) {
-        const hasMods = data.modules && data.modules.length > 0;
-        const hasExtra = data.extra_groups && data.extra_groups.length > 0;
-        if (!hasMods && !hasExtra) {
-            alert('Nessun modulo o file trovato in: ' + data.relpath);
-            return;
-        }
-        if (data.relpath && selectedPlan.some(x => x.relpath === data.relpath)) {
-            if (!confirm('Attenzione: la cartella "' + data.relpath + '" è già presente in Elementi Selezionati. Vuoi aggiungerla comunque una seconda volta?')) {
+        const subjectsList = (Array.isArray(data.subjects) && data.subjects.length > 0)
+            ? data.subjects
+            : [{
+                subject_name: data.subject_name,
+                relpath: data.relpath,
+                fingerprint: data.fingerprint || '',
+                from_cache: !!data.from_cache,
+                modules: data.modules || [],
+                extra_groups: data.extra_groups || [],
+                missing_dispensa: !!data.missing_dispensa,
+                missing_h5p: !!data.missing_h5p,
+                requires_extra_review: !!data.requires_extra_review,
+                target_sectionnum: data.target_sectionnum !== undefined ? data.target_sectionnum : -1
+            }];
+
+        const sourceRel = data.relpath || '';
+        let addedAny = false;
+
+        subjectsList.forEach(function(subData) {
+            const hasMods = subData.modules && subData.modules.length > 0;
+            const hasExtra = subData.extra_groups && subData.extra_groups.length > 0;
+            if (!hasMods && !hasExtra) {
                 return;
             }
+            addedAny = true;
+            const needsReview = !!subData.requires_extra_review;
+            const subjectItem = {
+                uid: Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                source_relpath: sourceRel || subData.relpath,
+                title: subData.subject_name,
+                relpath: subData.relpath,
+                fingerprint: subData.fingerprint || '',
+                from_cache: !!(subData.from_cache || data.from_cache),
+                target_sectionnum: (subData.target_sectionnum !== undefined) ? subData.target_sectionnum : -1,
+                expanded: true,
+                ignore_all_extra: !needsReview,
+                extra_applied: false,
+                missing_dispensa: !!subData.missing_dispensa,
+                missing_h5p: !!subData.missing_h5p,
+                requires_extra_review: needsReview,
+                extra_mod_filter: '__all__',
+                extra_groups: (subData.extra_groups || []).map(function(g) {
+                    const files = (g.files || []).map(function(f) {
+                        return Object.assign({ selected: true }, f);
+                    });
+                    return Object.assign({}, g, {
+                        files: files,
+                        samples: files.slice(0, 3).map(f => f.filename),
+                        _filesExpanded: false
+                    });
+                }),
+                root_activities: [],
+                modules: (subData.modules || []).map(function(m) {
+                    const modObj = {
+                        title: m.title,
+                        relpath: m.relpath || '',
+                        modnum: m.modnum || '',
+                        target_sectionnum: (m.target_sectionnum !== undefined) ? m.target_sectionnum : -1,
+                        enabled: m.enabled !== undefined ? !!m.enabled : true,
+                        expanded: !!m.expanded,
+                        activities: (m.activities || []).map(function(a) {
+                            return {
+                                type: a.type || 'pdf',
+                                modtype: a.modtype || (a.type === 'video' ? 'label' : (a.type === 'h5p' ? 'h5pactivity' : 'resource')),
+                                storage: a.storage || (a.type === 'h5p' ? 'embedded' : 'linked'),
+                                name: a.name,
+                                filename: a.filename,
+                                relpath: a.relpath,
+                                dir_relpath: a.dir_relpath || '',
+                                partnum: a.partnum || '',
+                                hash: a.hash || '',
+                                enabled: a.enabled !== undefined ? !!a.enabled : true
+                            };
+                        })
+                    };
+                    sortModuleActivities(modObj);
+                    return modObj;
+                })
+            };
+            if (getActionMode() === 'update' && activeUpdateTarget) {
+                applyTargetToSubject(subjectItem, activeUpdateTarget);
+            }
+            selectedPlan.push(subjectItem);
+        });
+
+        if (!addedAny) {
+            alert('Nessun modulo o file trovato in: ' + sourceRel);
+            return;
         }
-        const subjectItem = {
-            uid: Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-            title: data.subject_name,
-            relpath: data.relpath,
-            fingerprint: data.fingerprint || '',
-            from_cache: !!data.from_cache,
-            target_sectionnum: -1,
-            expanded: true,
-            ignore_all_extra: true,
-            extra_applied: false,
-            extra_groups: (data.extra_groups || []).map(function(g) {
-                return Object.assign({}, g, { samples: g.files.slice(0, 3).map(f => f.filename) });
-            }),
-            modules: (data.modules || []).map(function(m) {
-                return {
-                    title: m.title,
-                    relpath: m.relpath || '',
-                    modnum: m.modnum || '',
-                    target_sectionnum: -1,
-                    enabled: true,
-                    expanded: false,
-                    activities: (m.activities || []).map(function(a) {
-                        return {
-                            type: a.type || 'pdf',
-                            modtype: a.modtype || (a.type === 'video' ? 'label' : (a.type === 'h5p' ? 'h5pactivity' : 'resource')),
-                            storage: a.storage || (a.type === 'h5p' ? 'embedded' : 'linked'),
-                            name: a.name,
-                            filename: a.filename,
-                            relpath: a.relpath,
-                            hash: a.hash || '',
-                            enabled: true
-                        };
-                    })
-                };
-            })
-        };
-        if (getActionMode() === 'update' && activeUpdateTarget) {
-            applyTargetToSubject(subjectItem, activeUpdateTarget);
-        }
-        selectedPlan.push(subjectItem);
         renderSelectedPlan();
+        syncTreeSelectionButtons();
     }
 
     function applyExtraGroupsToSubject(subj) {
         if (!subj.extra_groups || subj.extra_groups.length === 0) return;
+        if (!Array.isArray(subj.root_activities)) subj.root_activities = [];
 
         subj.extra_groups.forEach(function(g) {
             if (subj.ignore_all_extra || g.action !== 'use') {
                 return;
             }
-            g.files.forEach(function(f) {
-                // Find target module by module_relpath or first module.
-                let targetMod = subj.modules.find(m => m.relpath === f.module_relpath);
-                if (!targetMod) {
-                    targetMod = subj.modules[0];
-                }
-                if (!targetMod) {
-                    targetMod = {
-                        title: f.module_title || 'Modulo Extra',
-                        relpath: f.module_relpath || subj.relpath,
-                        modnum: f.modnum || '',
-                        target_sectionnum: -1,
-                        enabled: true,
-                        expanded: false,
-                        activities: []
-                    };
-                    subj.modules.push(targetMod);
-                }
-
-                // Avoid duplicate insertion of same relpath.
-                if (targetMod.activities.some(a => a.relpath === f.relpath)) {
+            (g.files || []).forEach(function(f) {
+                if (f.selected === false) {
                     return;
                 }
-
                 const cleanfile = f.filename.replace(/\.[^.]+$/, '').replace(/_/g, ' ').trim();
                 const cleanfolder = (f.foldername || '').replace(/_/g, ' ').trim();
                 let actname = cleanfile;
@@ -1403,15 +1624,47 @@ if ($saveddraft !== null):
                         .replace(/\{cartella\}/g, cleanfolder);
                 }
 
-                targetMod.activities.push({
+                const actObj = {
                     type: g.category || 'other',
                     modtype: g.modtype || 'resource',
                     storage: g.storage || 'linked',
                     name: actname,
                     filename: f.filename,
                     relpath: f.relpath,
+                    dir_relpath: f.dir_relpath || '',
+                    partnum: f.partnum || '',
+                    hash: f.hash || '',
                     enabled: true
-                });
+                };
+
+                if (f.is_subject_root) {
+                    if (!subj.root_activities.some(a => a.relpath === f.relpath)) {
+                        subj.root_activities.push(actObj);
+                    }
+                    return;
+                }
+
+                let targetMod = subj.modules.find(m => m.relpath === f.module_relpath);
+                if (!targetMod) {
+                    targetMod = subj.modules[0];
+                }
+                if (!targetMod) {
+                    targetMod = {
+                        title: f.module_title || 'Modulo Extra',
+                        relpath: f.module_relpath || subj.relpath,
+                        modnum: f.modnum || '',
+                        target_sectionnum: -1,
+                        enabled: true,
+                        expanded: false,
+                        activities: []
+                    };
+                    subj.modules.push(targetMod);
+                }
+
+                if (!targetMod.activities.some(a => a.relpath === f.relpath)) {
+                    targetMod.activities.push(actObj);
+                    sortModuleActivities(targetMod);
+                }
             });
         });
         subj.extra_applied = true;
@@ -1550,10 +1803,14 @@ if ($saveddraft !== null):
 
     function renderSelectedPlan() {
         summaryBadge.textContent = selectedPlan.length + (selectedPlan.length === 1 ? ' materia' : ' materie');
+        if (clearPlanBtn) {
+            clearPlanBtn.style.display = selectedPlan.length > 0 ? '' : 'none';
+        }
         const isUpdate = (getActionMode() === 'update');
 
         if (selectedPlan.length === 0) {
             selectedContainer.innerHTML = '<div class="text-muted text-center py-3">Nessuna cartella selezionata. Seleziona una modalità e poi una cartella dall\'albero sopra.</div>';
+            syncTreeSelectionButtons();
             return;
         }
 
@@ -1630,24 +1887,30 @@ if ($saveddraft !== null):
             card.setAttribute('draggable', 'true');
             card.dataset.index = sIdx;
             card.addEventListener('dragstart', function(e) {
-                e.dataTransfer.setData('text/plain', sIdx);
+                if (e.target.closest('.cg-mod-card')) return;
+                dragState = { type: 'subject', sIdx: sIdx };
+                e.dataTransfer.setData('text/plain', 'subj:' + sIdx);
                 card.style.opacity = '0.4';
             });
-            card.addEventListener('dragend', function(e) {
+            card.addEventListener('dragend', function() {
+                dragState = null;
                 card.style.opacity = '1';
             });
             card.addEventListener('dragover', function(e) {
+                if (!dragState || dragState.type !== 'subject') return;
                 e.preventDefault();
                 card.style.borderColor = '#007bff';
             });
-            card.addEventListener('dragleave', function(e) {
+            card.addEventListener('dragleave', function() {
                 card.style.borderColor = '#ccc';
             });
             card.addEventListener('drop', function(e) {
+                if (!dragState || dragState.type !== 'subject') return;
                 e.preventDefault();
-                const fromIdx = parseInt(e.dataTransfer.getData('text/plain'), 10);
+                card.style.borderColor = '#ccc';
+                const fromIdx = dragState.sIdx;
                 const toIdx = sIdx;
-                if (!isNaN(fromIdx) && fromIdx !== toIdx) {
+                if (fromIdx !== toIdx) {
                     const moved = selectedPlan.splice(fromIdx, 1)[0];
                     selectedPlan.splice(toIdx, 0, moved);
                     renderSelectedPlan();
@@ -1759,8 +2022,25 @@ if ($saveddraft !== null):
             remBtn.type = 'button';
             remBtn.className = 'btn btn-sm btn-outline-danger';
             remBtn.textContent = '✕';
-            remBtn.onclick = function() { selectedPlan.splice(sIdx, 1); renderSelectedPlan(); };
+            remBtn.onclick = function() {
+                selectedPlan.splice(sIdx, 1);
+                renderSelectedPlan();
+                syncTreeSelectionButtons();
+            };
 
+            if (subj.extra_groups && subj.extra_groups.length > 0 && subj.extra_applied) {
+                const reopenExtraBtn = document.createElement('button');
+                reopenExtraBtn.type = 'button';
+                reopenExtraBtn.className = 'btn btn-sm btn-outline-warning';
+                reopenExtraBtn.textContent = '⚙ File extra';
+                reopenExtraBtn.title = 'Riapri gestione file extra / non previsti';
+                reopenExtraBtn.onclick = function() {
+                    subj.extra_applied = false;
+                    subj.ignore_all_extra = false;
+                    renderSelectedPlan();
+                };
+                header.appendChild(reopenExtraBtn);
+            }
             header.appendChild(bulkAutoBtn);
             if (llmEnabled) {
                 header.appendChild(bulkLlmBtn);
@@ -1774,15 +2054,33 @@ if ($saveddraft !== null):
                 const body = document.createElement('div');
                 body.className = 'py-1';
 
-                // Extra non-standard files warning (Standard mode).
+                // Extra non-standard files warning & granular approval (Standard mode).
                 if (subj.extra_groups && subj.extra_groups.length > 0 && !subj.extra_applied) {
                     const extraBox = document.createElement('div');
                     extraBox.className = 'cg-extra-box';
 
-                    const totalExtra = subj.extra_groups.reduce((acc, g) => acc + g.count, 0);
+                    const modFilter = subj.extra_mod_filter || '__all__';
+                    const fileMatchesModFilter = function(f) {
+                        if (modFilter === '__all__') return true;
+                        if (modFilter === '__root__') return !!f.is_subject_root;
+                        return (f.module_relpath || '') === modFilter;
+                    };
+
+                    const totalExtra = subj.extra_groups.reduce((acc, g) => acc + (g.files || []).filter(fileMatchesModFilter).length, 0);
+                    const totalSel = subj.extra_groups.reduce(function(acc, g) {
+                        if (g.action !== 'use') return acc;
+                        return acc + (g.files || []).filter(f => fileMatchesModFilter(f) && f.selected !== false).length;
+                    }, 0);
+
                     const topRow = document.createElement('div');
                     topRow.className = 'd-flex justify-content-between align-items-center flex-wrap mb-2';
-                    topRow.innerHTML = '<div><strong>⚠ File non previsti dallo standard rilevati:</strong> ' + subj.extra_groups.length + ' gruppi (' + totalExtra + ' file totali)</div>';
+                    const warnReasons = [];
+                    if (subj.missing_dispensa) warnReasons.push('PDF dispensa standard mancanti');
+                    if (subj.missing_h5p) warnReasons.push('Test H5P standard mancanti');
+                    const reasonHtml = warnReasons.length > 0
+                        ? '<div class="small text-danger font-weight-bold">⚠ Verifica obbligatoria (' + escHtml(warnReasons.join(', ')) + '): approva o deseleziona i file trovati qui sotto.</div>'
+                        : '';
+                    topRow.innerHTML = '<div><strong>⚠ File non previsti dallo standard rilevati:</strong> ' + subj.extra_groups.length + ' gruppi (' + totalSel + '/' + totalExtra + ' file selezionati)' + reasonHtml + '</div>';
 
                     const ignLabel = document.createElement('label');
                     ignLabel.className = 'mb-0 font-weight-bold';
@@ -1800,16 +2098,218 @@ if ($saveddraft !== null):
                     extraBox.appendChild(topRow);
 
                     if (!subj.ignore_all_extra) {
+                        // Extension multi-filter & per-module filter toolbar.
+                        const toolbar = document.createElement('div');
+                        toolbar.className = 'bg-white border rounded p-2 mb-2 d-flex flex-wrap align-items-center';
+                        toolbar.style.gap = '10px';
+
+                        // Collect unique extensions across extra_groups.
+                        const extCounts = {};
+                        subj.extra_groups.forEach(function(g) {
+                            const ex = (g.ext || '').toLowerCase() || 'other';
+                            const cnt = (g.files || []).filter(fileMatchesModFilter).length;
+                            if (cnt > 0) extCounts[ex] = (extCounts[ex] || 0) + cnt;
+                        });
+                        if (!subj._extMultiFilter) {
+                            subj._extMultiFilter = {};
+                            Object.keys(extCounts).forEach(function(ex) {
+                                subj._extMultiFilter[ex] = subj.extra_groups.some(g => (g.ext || '').toLowerCase() === ex && g.action === 'use');
+                            });
+                        }
+
+                        const extWrap = document.createElement('div');
+                        extWrap.className = 'd-flex align-items-center flex-wrap';
+                        extWrap.style.gap = '6px';
+                        extWrap.innerHTML = '<strong class="small">Estensioni:</strong>';
+                        Object.keys(extCounts).forEach(function(ex) {
+                            const lbl = document.createElement('label');
+                            lbl.className = 'small mb-0 border rounded px-2 py-0 bg-light';
+                            lbl.style.cursor = 'pointer';
+                            const cb = document.createElement('input');
+                            cb.type = 'checkbox';
+                            cb.className = 'mr-1';
+                            cb.checked = !!subj._extMultiFilter[ex];
+                            cb.onchange = function() { subj._extMultiFilter[ex] = this.checked; };
+                            lbl.appendChild(cb);
+                            lbl.appendChild(document.createTextNode('.' + ex + ' (' + extCounts[ex] + ')'));
+                            extWrap.appendChild(lbl);
+                        });
+
+                        const applyExtBtn = document.createElement('button');
+                        applyExtBtn.type = 'button';
+                        applyExtBtn.className = 'btn btn-sm btn-outline-primary py-0';
+                        applyExtBtn.textContent = 'Usa estensioni selezionate';
+                        applyExtBtn.onclick = function() {
+                            subj.extra_groups.forEach(function(g) {
+                                const ex = (g.ext || '').toLowerCase() || 'other';
+                                const want = !!subj._extMultiFilter[ex];
+                                (g.files || []).forEach(function(f) {
+                                    if (fileMatchesModFilter(f)) f.selected = want;
+                                });
+                                if (modFilter === '__all__') {
+                                    g.action = want ? 'use' : 'ignore';
+                                } else if (want) {
+                                    g.action = 'use';
+                                }
+                            });
+                            renderSelectedPlan();
+                        };
+
+                        const useAllBtn = document.createElement('button');
+                        useAllBtn.type = 'button';
+                        useAllBtn.className = 'btn btn-sm btn-outline-success py-0';
+                        useAllBtn.textContent = 'Usa tutti';
+                        useAllBtn.onclick = function() {
+                            Object.keys(extCounts).forEach(ex => { subj._extMultiFilter[ex] = true; });
+                            subj.extra_groups.forEach(function(g) {
+                                g.action = 'use';
+                                (g.files || []).forEach(function(f) {
+                                    if (fileMatchesModFilter(f)) f.selected = true;
+                                });
+                            });
+                            renderSelectedPlan();
+                        };
+
+                        const noneBtn = document.createElement('button');
+                        noneBtn.type = 'button';
+                        noneBtn.className = 'btn btn-sm btn-outline-secondary py-0';
+                        noneBtn.textContent = 'Deseleziona tutti';
+                        noneBtn.onclick = function() {
+                            Object.keys(extCounts).forEach(ex => { subj._extMultiFilter[ex] = false; });
+                            subj.extra_groups.forEach(function(g) {
+                                (g.files || []).forEach(function(f) {
+                                    if (fileMatchesModFilter(f)) f.selected = false;
+                                });
+                                if (modFilter === '__all__') g.action = 'ignore';
+                            });
+                            renderSelectedPlan();
+                        };
+
+                        extWrap.appendChild(applyExtBtn);
+                        extWrap.appendChild(useAllBtn);
+                        extWrap.appendChild(noneBtn);
+                        toolbar.appendChild(extWrap);
+
+                        // Module filter dropdown.
+                        const modFilterSel = document.createElement('select');
+                        modFilterSel.className = 'form-control form-control-sm';
+                        modFilterSel.style.maxWidth = '240px';
+                        const allModOpt = document.createElement('option');
+                        allModOpt.value = '__all__';
+                        allModOpt.textContent = 'Filtro modulo: Tutti i moduli';
+                        if (modFilter === '__all__') allModOpt.selected = true;
+                        modFilterSel.appendChild(allModOpt);
+                        const hasRootFiles = subj.extra_groups.some(g => (g.files || []).some(f => f.is_subject_root));
+                        if (hasRootFiles) {
+                            const rOpt = document.createElement('option');
+                            rOpt.value = '__root__';
+                            rOpt.textContent = 'Solo file nella root materia';
+                            if (modFilter === '__root__') rOpt.selected = true;
+                            modFilterSel.appendChild(rOpt);
+                        }
+                        (subj.modules || []).forEach(function(m) {
+                            const o = document.createElement('option');
+                            o.value = m.relpath;
+                            o.textContent = 'Modulo: ' + m.title;
+                            if (modFilter === m.relpath) o.selected = true;
+                            modFilterSel.appendChild(o);
+                        });
+                        modFilterSel.onchange = function() {
+                            subj.extra_mod_filter = this.value;
+                            renderSelectedPlan();
+                        };
+                        toolbar.appendChild(modFilterSel);
+                        extraBox.appendChild(toolbar);
+
                         const tblWrap = document.createElement('div');
                         tblWrap.className = 'table-responsive';
                         const tbl = document.createElement('table');
                         tbl.className = 'table table-sm table-bordered bg-white mb-2';
-                        tbl.innerHTML = '<thead class="thead-light"><tr><th>Gruppo file</th><th>Azione</th><th>Componente Moodle</th><th>Link / Incorpora</th><th>Regola titolo</th></tr></thead>';
+                        tbl.innerHTML = '<thead class="thead-light"><tr><th>Gruppo omogeneo / File singoli</th><th>Azione</th><th>Componente Moodle</th><th>Link / Incorpora</th><th>Regola titolo</th></tr></thead>';
                         const tb = document.createElement('tbody');
                         subj.extra_groups.forEach(function(g) {
+                            const visibleFiles = (g.files || []).filter(fileMatchesModFilter);
+                            if (visibleFiles.length === 0) return;
+
+                            const selCount = (g.action === 'use') ? visibleFiles.filter(f => f.selected !== false).length : 0;
                             const tr = document.createElement('tr');
                             tr.innerHTML = buildGroupRowHtml(g, 'cg-ext');
+                            const firstTd = tr.querySelector('td');
+                            if (firstTd) {
+                                const ctrlBar = document.createElement('div');
+                                ctrlBar.className = 'mt-1 d-flex align-items-center flex-wrap';
+                                ctrlBar.style.gap = '6px';
+
+                                const grpChk = document.createElement('input');
+                                grpChk.type = 'checkbox';
+                                grpChk.checked = (g.action === 'use' && selCount > 0);
+                                grpChk.title = 'Seleziona/Deseleziona tutti i file di questo gruppo';
+                                grpChk.onchange = function() {
+                                    const chk = this.checked;
+                                    g.action = chk ? 'use' : 'ignore';
+                                    visibleFiles.forEach(f => { f.selected = chk; });
+                                    renderSelectedPlan();
+                                };
+
+                                const cntBadge = document.createElement('span');
+                                cntBadge.className = selCount > 0 ? 'badge badge-success bg-success text-white' : 'badge badge-secondary bg-secondary text-white';
+                                cntBadge.textContent = selCount + '/' + visibleFiles.length + ' selezionati';
+
+                                const toggleFilesBtn = document.createElement('button');
+                                toggleFilesBtn.type = 'button';
+                                toggleFilesBtn.className = 'btn btn-sm btn-outline-secondary py-0 px-1';
+                                toggleFilesBtn.style.fontSize = '11px';
+                                toggleFilesBtn.textContent = (g._filesExpanded ? '▼ Nascondi file' : '▶ Scegli singoli (' + visibleFiles.length + ')');
+                                toggleFilesBtn.onclick = function() {
+                                    g._filesExpanded = !g._filesExpanded;
+                                    renderSelectedPlan();
+                                };
+
+                                ctrlBar.appendChild(grpChk);
+                                ctrlBar.appendChild(cntBadge);
+                                ctrlBar.appendChild(toggleFilesBtn);
+                                firstTd.appendChild(ctrlBar);
+                            }
                             tb.appendChild(tr);
+
+                            if (g._filesExpanded) {
+                                const filesTr = document.createElement('tr');
+                                const filesTd = document.createElement('td');
+                                filesTd.colSpan = 5;
+                                filesTd.className = 'bg-light p-2';
+                                const listDiv = document.createElement('div');
+                                listDiv.className = 'cg-ext-files-list';
+
+                                visibleFiles.forEach(function(f) {
+                                    const fRow = document.createElement('label');
+                                    fRow.className = 'cg-ext-file-item mb-0';
+                                    fRow.style.cursor = 'pointer';
+                                    const fChk = document.createElement('input');
+                                    fChk.type = 'checkbox';
+                                    fChk.checked = (g.action === 'use' && f.selected !== false);
+                                    fChk.onchange = function() {
+                                        f.selected = this.checked;
+                                        if (this.checked && g.action !== 'use') g.action = 'use';
+                                        renderSelectedPlan();
+                                    };
+                                    const fName = document.createElement('span');
+                                    fName.className = 'font-weight-bold';
+                                    fName.textContent = f.filename;
+                                    const fLoc = document.createElement('small');
+                                    fLoc.className = 'text-muted ml-auto';
+                                    fLoc.textContent = f.is_subject_root
+                                        ? 'Root materia'
+                                        : ((f.module_title || '') + (f.foldername ? ' → ' + f.foldername : ''));
+
+                                    fRow.appendChild(fChk);
+                                    fRow.appendChild(fName);
+                                    fRow.appendChild(fLoc);
+                                    listDiv.appendChild(fRow);
+                                });
+                                filesTd.appendChild(listDiv);
+                                filesTr.appendChild(filesTd);
+                                tb.appendChild(filesTr);
+                            }
                         });
                         tbl.appendChild(tb);
                         tblWrap.appendChild(tbl);
@@ -1817,9 +2317,17 @@ if ($saveddraft !== null):
 
                         tb.addEventListener('change', function(e) {
                             const key = e.target.getAttribute('data-key');
+                            if (!key) return;
                             const g = subj.extra_groups.find(x => x.key === key);
                             if (!g) return;
-                            if (e.target.classList.contains('cg-ext-action')) g.action = e.target.value;
+                            if (e.target.classList.contains('cg-ext-action')) {
+                                g.action = e.target.value;
+                                if (g.action === 'use') {
+                                    (g.files || []).forEach(f => { if (f.selected === undefined) f.selected = true; });
+                                }
+                                renderSelectedPlan();
+                                return;
+                            }
                             if (e.target.classList.contains('cg-ext-modtype')) g.modtype = e.target.value;
                             if (e.target.classList.contains('cg-ext-storage')) g.storage = e.target.value;
                             if (e.target.classList.contains('cg-ext-trule')) {
@@ -1838,8 +2346,8 @@ if ($saveddraft !== null):
 
                         const applyExtraBtn = document.createElement('button');
                         applyExtraBtn.type = 'button';
-                        applyExtraBtn.className = 'btn btn-sm btn-warning';
-                        applyExtraBtn.textContent = 'Aggiungi i gruppi selezionati ai moduli';
+                        applyExtraBtn.className = 'btn btn-sm btn-warning font-weight-bold';
+                        applyExtraBtn.textContent = '✓ Approva e posiziona i file extra selezionati (' + totalSel + ')';
                         applyExtraBtn.onclick = function() { applyExtraGroupsToSubject(subj); };
                         extraBox.appendChild(applyExtraBtn);
                     }
@@ -1847,12 +2355,84 @@ if ($saveddraft !== null):
                     body.appendChild(extraBox);
                 }
 
-                subj.modules.forEach(function(mod) {
+                // Render root-level subject activities if present.
+                if (Array.isArray(subj.root_activities) && subj.root_activities.length > 0) {
+                    const rootBox = document.createElement('div');
+                    rootBox.className = 'cg-mod-card border-info';
+                    rootBox.innerHTML = '<div class="cg-mod-header bg-light"><strong>📌 Risorse nella root della materia</strong> <small class="text-muted">(' + subj.root_activities.length + ' attività)</small></div>';
+                    const rootList = document.createElement('div');
+                    rootList.className = 'cg-act-list';
+                    subj.root_activities.forEach(function(ra) {
+                        const rRow = document.createElement('div');
+                        rRow.className = 'cg-act-row';
+                        const rChk = document.createElement('input');
+                        rChk.type = 'checkbox';
+                        rChk.checked = ra.enabled !== false;
+                        rChk.onchange = function() { ra.enabled = this.checked; };
+                        const rBadge = document.createElement('span');
+                        rBadge.className = 'cg-badge cg-badge-' + (ra.type || 'other');
+                        rBadge.textContent = ra.filename;
+                        const rInp = document.createElement('input');
+                        rInp.type = 'text';
+                        rInp.className = 'form-control form-control-sm';
+                        rInp.style.flex = '1';
+                        rInp.value = ra.name;
+                        rInp.oninput = function() { ra.name = this.value; };
+                        rRow.appendChild(rChk);
+                        rRow.appendChild(rBadge);
+                        rRow.appendChild(rInp);
+                        rootList.appendChild(rRow);
+                    });
+                    rootBox.appendChild(rootList);
+                    body.appendChild(rootBox);
+                }
+
+                subj.modules.forEach(function(mod, mIdx) {
                     const modCard = document.createElement('div');
                     modCard.className = 'cg-mod-card';
+                    modCard.setAttribute('draggable', 'true');
+                    modCard.addEventListener('dragstart', function(e) {
+                        e.stopPropagation();
+                        dragState = { type: 'module', subjUid: subj.uid, mIdx: mIdx };
+                        e.dataTransfer.setData('text/plain', 'mod:' + subj.uid + ':' + mIdx);
+                        modCard.style.opacity = '0.4';
+                    });
+                    modCard.addEventListener('dragend', function(e) {
+                        e.stopPropagation();
+                        dragState = null;
+                        modCard.style.opacity = '1';
+                    });
+                    modCard.addEventListener('dragover', function(e) {
+                        if (!dragState || dragState.type !== 'module' || dragState.subjUid !== subj.uid) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        modCard.style.borderColor = '#007bff';
+                    });
+                    modCard.addEventListener('dragleave', function(e) {
+                        e.stopPropagation();
+                        modCard.style.borderColor = '#e3e8ee';
+                    });
+                    modCard.addEventListener('drop', function(e) {
+                        if (!dragState || dragState.type !== 'module' || dragState.subjUid !== subj.uid) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        modCard.style.borderColor = '#e3e8ee';
+                        const fromM = dragState.mIdx;
+                        if (fromM !== mIdx) {
+                            const movedM = subj.modules.splice(fromM, 1)[0];
+                            subj.modules.splice(mIdx, 0, movedM);
+                            renderSelectedPlan();
+                        }
+                    });
 
                     const modHeader = document.createElement('div');
                     modHeader.className = 'cg-mod-header';
+
+                    const modDragHandle = document.createElement('span');
+                    modDragHandle.className = 'cg-drag-handle';
+                    modDragHandle.textContent = '⋮⋮';
+                    modDragHandle.title = 'Trascina per riordinare questo modulo';
+                    modHeader.appendChild(modDragHandle);
 
                     const modExp = document.createElement('button');
                     modExp.type = 'button';
@@ -2160,6 +2740,14 @@ if ($saveddraft !== null):
         if (mode === 'update' && (!targetCourseSelect || parseInt(targetCourseSelect.value, 10) <= 0)) {
             e.preventDefault();
             alert('Seleziona un corso esistente da aggiornare.');
+            return;
+        }
+        const unreviewedSubj = selectedPlan.find(function(s) {
+            return s.requires_extra_review && !s.ignore_all_extra && !s.extra_applied;
+        });
+        if (unreviewedSubj) {
+            e.preventDefault();
+            alert('Attenzione: nella materia "' + unreviewedSubj.title + '" mancano PDF/H5P standard e ci sono file extra da approvare. Clicca su "✓ Approva e posiziona i file extra selezionati" oppure spunta "Ignora tutti i file non previsti" prima di procedere.');
             return;
         }
         let dupCount = 0;

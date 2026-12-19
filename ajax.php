@@ -97,6 +97,31 @@ if ($action === 'coursestructure') {
     exit;
 }
 
+if ($action === 'deletecoursetarget') {
+    $courseid = required_param('courseid', PARAM_INT);
+    $targettype = required_param('targettype', PARAM_ALPHA);
+    $targetid = required_param('targetid', PARAM_INT);
+    $res = local_coursegenerator_manager::delete_course_target($courseid, $targettype, $targetid);
+    echo json_encode($res);
+    exit;
+}
+
+if ($action === 'diffcourse') {
+    $courseid = required_param('courseid', PARAM_INT);
+    $pathsjson = optional_param('paths_json', '[]', PARAM_RAW);
+    $paths = json_decode($pathsjson, true);
+    if (!is_array($paths)) {
+        $paths = [];
+    }
+    $res = local_coursegenerator_manager::diff_course_against_repo($courseid, $repopath, $paths);
+    if (isset($res['error'])) {
+        echo json_encode(['ok' => false, 'error' => $res['error']]);
+    } else {
+        echo json_encode($res);
+    }
+    exit;
+}
+
 if ($action === 'savedraft') {
     $draftjson = optional_param('draft_json', '', PARAM_RAW);
     $draft = json_decode($draftjson, true);

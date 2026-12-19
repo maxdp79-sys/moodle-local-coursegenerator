@@ -146,9 +146,15 @@ class provider implements
      * @param \context $context The context.
      */
     public static function delete_data_for_all_users_in_context(\context $context): void {
-        global $DB;
+        global $DB, $CFG;
         if ($context->contextlevel == CONTEXT_SYSTEM) {
             $DB->delete_records('local_coursegenerator_jobs', []);
+            $draftdir = rtrim((string)$CFG->dataroot, '/') . '/local_coursegenerator/drafts';
+            if (is_dir($draftdir)) {
+                foreach (glob($draftdir . '/draft_u*.json') ?: [] as $f) {
+                    @unlink($f);
+                }
+            }
         }
     }
 
@@ -158,7 +164,7 @@ class provider implements
      * @param approved_contextlist $contextlist The approved contextlist.
      */
     public static function delete_data_for_user(approved_contextlist $contextlist): void {
-        global $DB;
+        global $DB, $CFG;
         $userid = $contextlist->get_user()->id;
         $systemcontext = \context_system::instance();
 
@@ -168,6 +174,10 @@ class provider implements
 
         $DB->delete_records('local_coursegenerator_jobs', ['userid' => $userid]);
         unset_user_preference('local_coursegenerator_draft', $userid);
+        $draftfile = rtrim((string)$CFG->dataroot, '/') . '/local_coursegenerator/drafts/draft_u' . (int)$userid . '.json';
+        if (is_file($draftfile)) {
+            @unlink($draftfile);
+        }
     }
 
     /**
@@ -176,15 +186,20 @@ class provider implements
      * @param approved_userlist $userlist The approved userlist.
      */
     public static function delete_data_for_users(approved_userlist $userlist): void {
-        global $DB;
+        global $DB, $CFG;
         $context = $userlist->get_context();
         if ($context->contextlevel == CONTEXT_SYSTEM) {
             $userids = $userlist->get_userids();
             if (!empty($userids)) {
                 list($insql, $inparams) = $DB->get_in_or_equal($userids, SQL_PARAMS_QM);
                 $DB->delete_records_select('local_coursegenerator_jobs', "userid $insql", $inparams);
+                $draftdir = rtrim((string)$CFG->dataroot, '/') . '/local_coursegenerator/drafts';
                 foreach ($userids as $userid) {
                     unset_user_preference('local_coursegenerator_draft', $userid);
+                    $draftfile = $draftdir . '/draft_u' . (int)$userid . '.json';
+                    if (is_file($draftfile)) {
+                        @unlink($draftfile);
+                    }
                 }
             }
         }

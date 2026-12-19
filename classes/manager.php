@@ -65,6 +65,50 @@ class local_coursegenerator_manager {
     }
 
     /**
+     * Check if a directory name should be ignored during scanning/browsing (hidden or asset folders).
+     */
+    private static function is_ignored_dir_name(string $name): bool {
+        if ($name === '' || $name === '.' || $name === '..' || $name[0] === '.') {
+            return true;
+        }
+        $lower = strtolower($name);
+        if ($lower === 'slides' || $lower === 'images') {
+            return true;
+        }
+        if (preg_match('/^m\d+_(slides|images)$/i', $name)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Check if a directory name represents a pure numeric year folder (e.g. "01", "02").
+     */
+    private static function is_year_dirname(string $name): bool {
+        return (bool)preg_match('/^\d{1,2}$/', trim($name));
+    }
+
+    /**
+     * Check if a directory name looks like a module/unit/part folder rather than a subject folder.
+     */
+    private static function is_module_like_dirname(string $name): bool {
+        $name = trim($name);
+        if (preg_match('/^(modulo|module|ud|unit|unita|unità|tema|topic|lezione|lesson)(?:\s*\d+|\b)/i', $name)) {
+            return true;
+        }
+        if (preg_match('/^m\d+[_\s-]/i', $name)) {
+            return true;
+        }
+        if (preg_match('/^\d{1,2}\s+\D+/u', $name)) {
+            return true;
+        }
+        if (preg_match('/storia\s+aggiuntive/i', $name)) {
+            return true;
+        }
+        return self::extract_part_number($name) !== '';
+    }
+
+    /**
      * Compute a lightweight fingerprint of all directories inside a folder (mtimes + dir count).
      */
     public static function compute_tree_fingerprint(string $dir): string {
@@ -81,7 +125,7 @@ class local_coursegenerator_manager {
             foreach ($it as $item) {
                 if ($item->isDir()) {
                     $name = $item->getFilename();
-                    if ($name === '' || $name[0] === '.' || strtolower($name) === 'slides') {
+                    if (self::is_ignored_dir_name($name)) {
                         continue;
                     }
                     $dircount++;
@@ -301,10 +345,7 @@ class local_coursegenerator_manager {
 
         $dirs = [];
         foreach ($entries as $entry) {
-            if ($entry === '.' || $entry === '..' || $entry[0] === '.') {
-                continue;
-            }
-            if (strtolower($entry) === 'slides') {
+            if (self::is_ignored_dir_name($entry)) {
                 continue;
             }
             $childfull = $dir . '/' . $entry;
@@ -330,7 +371,7 @@ class local_coursegenerator_manager {
     }
 
     /**
-     * Check if a directory contains subdirectories (ignoring hidden and 'slides').
+     * Check if a directory contains subdirectories (ignoring hidden and asset dirs).
      */
     private static function dir_has_subdirectories(string $dir): bool {
         $entries = @scandir($dir);
@@ -338,7 +379,7 @@ class local_coursegenerator_manager {
             return false;
         }
         foreach ($entries as $entry) {
-            if ($entry === '.' || $entry === '..' || $entry[0] === '.' || strtolower($entry) === 'slides') {
+            if (self::is_ignored_dir_name($entry)) {
                 continue;
             }
             if (is_dir($dir . '/' . $entry)) {
@@ -732,6 +773,23 @@ class local_coursegenerator_manager {
         }
 
         // If filename has prefix with numbers like spagnolo_a1_m1.mp4 -> norm "spagnolo_a#_m#".
+        // For topic-named descriptive PDFs (even starting with a number like "4 I Fattori...") or non-standard H5P, group homogeneously by type.
+        if ($ext === 'pdf') {
+            return [
+                'key' => 'extra:descriptive:pdf',
+                'pattern' => 'PDF descrittivi / Dispense personalizzate (*.pdf)',
+                'ext' => 'pdf',
+                'sample_base' => $baselower,
+            ];
+        }
+        if ($ext === 'h5p') {
+            return [
+                'key' => 'extra:h5p:h5p',
+                'pattern' => 'Attività H5P personalizzate (*.h5p)',
+                'ext' => 'h5p',
+                'sample_base' => $baselower,
+            ];
+        }
         if ($norm !== $baselower && strlen($norm) >= 4) {
             return [
                 'key' => 'pattern:' . $norm . ':' . $ext,
@@ -741,18 +799,18 @@ class local_coursegenerator_manager {
             ];
         }
 
-        // Topic-specific PDFs (one per part folder, e.g. in eco_azi/01) or general files grouped by extension.
+        // General files grouped by extension.
         return [
             'key' => 'ext:' . $ext . ':' . $cls['role'],
-            'pattern' => ($cls['role'] === 'extra_pdf') ? 'Altri PDF descrittivi (*.pdf)' : ('File *.' . $ext),
+            'pattern' => 'File *.' . $ext,
             'ext' => $ext,
             'sample_base' => $baselower,
         ];
     }
 
     /**
-     * STANDARD MODE: Inspect a selected repository folder and return Subject -> Modules -> Activities
-     * PLUS grouped unexpected/non-standard files (`extra_groups`) so the user can ignore or include them.
+     * STANDARD MODE: Inspect a selected repository folder (single subject, year folder, or multi-subject container)
+     * and return one or more Subject -> Modules -> Activities entries PLUS grouped extra files.
      */
     public static function inspect_folder(string $repopath, string $relpath, bool $forcerescan = false): array {
         $dir = self::resolve_safe_path($repopath, $relpath);
@@ -761,18 +819,112 @@ class local_coursegenerator_manager {
         }
 
         $relclean = trim(str_replace('\\', '/', $relpath), '/');
-        $cachekey = 'standard:' . realpath($repopath) . ':' . $relclean;
+        $cachekey = 'standard_v2:' . realpath($repopath) . ':' . $relclean;
         if ($cached = self::get_scan_cache($cachekey, $dir, $forcerescan)) {
             return $cached;
         }
 
-        $subjectname = self::guess_subject_name($relclean);
+        $availablemods = self::get_available_activity_types();
+        $subjectdirs = self::expand_subject_targets($dir, $relclean);
+
+        $subjects = [];
+        foreach ($subjectdirs as $target) {
+            $subjdata = self::inspect_single_subject(
+                $target['dir'],
+                $target['relpath'],
+                $target['subject_name'],
+                $availablemods
+            );
+            if (!empty($subjdata['modules']) || !empty($subjdata['extra_groups'])) {
+                $subjects[] = $subjdata;
+            }
+        }
+
+        if (empty($subjects)) {
+            $subjects[] = self::inspect_single_subject($dir, $relclean, self::guess_subject_name($relclean), $availablemods);
+        }
+
+        $first = $subjects[0];
+        $payload = [
+            'mode' => 'standard',
+            'relpath' => $relclean,
+            'fingerprint' => self::compute_tree_fingerprint($dir),
+            'subjects' => $subjects,
+            // Compatibility fields for single-subject callers.
+            'subject_name' => $first['subject_name'],
+            'modules' => $first['modules'],
+            'extra_groups' => $first['extra_groups'],
+        ];
+
+        return self::set_scan_cache($cachekey, $dir, $payload);
+    }
+
+    /**
+     * Expand a selected folder into leaf subject/year directories when the user selects a multi-subject
+     * track/year container (e.g. "afm", "serv_socsan", or a subject containing year folders "01", "02").
+     */
+    private static function expand_subject_targets(string $dir, string $relclean, int $depth = 0): array {
+        if ($depth >= 3) {
+            return [['dir' => $dir, 'relpath' => $relclean, 'subject_name' => self::guess_subject_name($relclean)]];
+        }
+        $subfolders = self::list_immediate_dirs($dir);
+        if (empty($subfolders)) {
+            return [['dir' => $dir, 'relpath' => $relclean, 'subject_name' => self::guess_subject_name($relclean)]];
+        }
+
+        foreach ($subfolders as $sf) {
+            if (self::is_module_like_dirname($sf)) {
+                return [['dir' => $dir, 'relpath' => $relclean, 'subject_name' => self::guess_subject_name($relclean)]];
+            }
+        }
+
+        // Check if children are pure numeric year folders ("01", "02") OR child subject folders that have subdirs.
+        $allnumeric = true;
+        $childhassubdirs = false;
+        foreach ($subfolders as $sf) {
+            if (!self::is_year_dirname($sf)) {
+                $allnumeric = false;
+            }
+            if (self::dir_has_subdirectories($dir . '/' . $sf)) {
+                $childhassubdirs = true;
+            }
+        }
+
+        if ($allnumeric || $childhassubdirs) {
+            $targets = [];
+            foreach ($subfolders as $sf) {
+                $subfull = $dir . '/' . $sf;
+                $subrel = ($relclean === '') ? $sf : $relclean . '/' . $sf;
+                $expanded = self::expand_subject_targets($subfull, $subrel, $depth + 1);
+                foreach ($expanded as $ex) {
+                    if ($allnumeric && count($subfolders) > 1 && self::is_year_dirname($sf)) {
+                        $ex['subject_name'] = self::guess_subject_name($subrel) . ' (' . (int)$sf . '° anno)';
+                    }
+                    $targets[] = $ex;
+                }
+            }
+            if (!empty($targets)) {
+                return $targets;
+            }
+        }
+
+        return [['dir' => $dir, 'relpath' => $relclean, 'subject_name' => self::guess_subject_name($relclean)]];
+    }
+
+    /**
+     * Inspect a single subject (or year) directory and return its modules, extra groups, and missing-standard flags.
+     */
+    private static function inspect_single_subject(
+        string $dir,
+        string $relclean,
+        string $subjectname,
+        array $availablemods
+    ): array {
         $subfolders = self::list_immediate_dirs($dir);
         $directfiles = self::list_all_non_hidden_files($dir);
 
         $modules = [];
         $extragroups = [];
-        $availablemods = self::get_available_activity_types();
 
         $haspartchildren = false;
         foreach ($subfolders as $sf) {
@@ -788,7 +940,7 @@ class local_coursegenerator_manager {
             $partnum = self::extract_part_number($foldername);
             $modtitle = self::format_module_title($foldername);
             $activities = self::map_standard_folder_files(
-                $dir, $relclean, $subjectname, $modnum, $partnum, $modtitle, $relclean, $extragroups, $availablemods
+                $dir, $relclean, $subjectname, $modnum, $partnum, $modtitle, $relclean, $extragroups, $availablemods, false
             );
             if (!empty($activities)) {
                 $modules[] = [
@@ -832,37 +984,81 @@ class local_coursegenerator_manager {
                 }
             }
 
-            if (empty($modules) && !empty($directfiles)) {
-                $foldername = basename($dir);
-                $modnum = self::extract_module_number($foldername);
-                $modtitle = self::format_module_title($foldername);
-                $activities = self::map_standard_folder_files(
-                    $dir, $relclean, $subjectname, $modnum, '', $modtitle, $relclean, $extragroups, $availablemods
-                );
-                if (!empty($activities) || !empty($extragroups)) {
-                    $modules[] = [
-                        'title' => $modtitle,
-                        'relpath' => $relclean,
-                        'modnum' => $modnum,
-                        'activities' => $activities,
-                    ];
+            if (!empty($directfiles)) {
+                if (empty($modules)) {
+                    $foldername = basename($dir);
+                    $modnum = self::extract_module_number($foldername);
+                    $modtitle = self::format_module_title($foldername);
+                    $activities = self::map_standard_folder_files(
+                        $dir, $relclean, $subjectname, $modnum, '', $modtitle, $relclean, $extragroups, $availablemods, false
+                    );
+                    if (!empty($activities) || !empty($extragroups)) {
+                        $modules[] = [
+                            'title' => $modtitle,
+                            'relpath' => $relclean,
+                            'modnum' => $modnum,
+                            'activities' => $activities,
+                        ];
+                    }
+                } else {
+                    // Files directly in the subject root alongside module folders belong to the subject root.
+                    self::map_standard_folder_files(
+                        $dir, $relclean, $subjectname, '', '', $subjectname, $relclean, $extragroups, $availablemods, true
+                    );
                 }
             }
         }
 
-        // Convert extra_groups associative map to indexed array.
-        $extralist = array_values($extragroups);
+        // Detect missing standard PDF (dispensa) or H5P (test) and actionable extra files requiring approval.
+        $missingdispensa = false;
+        $missingh5p = false;
+        foreach ($modules as $m) {
+            if (empty($m['activities'])) {
+                $missingdispensa = true;
+                $missingh5p = true;
+                continue;
+            }
+            $hasdisp = false;
+            $hash5p = false;
+            foreach ($m['activities'] as $a) {
+                if (($a['type'] ?? '') === 'dispensa') {
+                    $hasdisp = true;
+                }
+                if (($a['type'] ?? '') === 'h5p') {
+                    $hash5p = true;
+                }
+            }
+            if (!$hasdisp) {
+                $missingdispensa = true;
+            }
+            if (!$hash5p) {
+                $missingh5p = true;
+            }
+        }
 
-        $payload = [
-            'mode' => 'standard',
+        $hasactionableextra = false;
+        foreach ($extragroups as &$eg) {
+            if (!empty($eg['requires_review'])) {
+                $hasactionableextra = true;
+                if (($missingdispensa && $eg['category'] === 'pdf')
+                    || ($missingh5p && $eg['category'] === 'h5p')
+                    || in_array($eg['category'], ['video', 'audio'], true)) {
+                    $eg['action'] = 'use';
+                }
+            }
+        }
+        unset($eg);
+
+        return [
             'subject_name' => $subjectname,
             'relpath' => $relclean,
             'fingerprint' => self::compute_tree_fingerprint($dir),
             'modules' => $modules,
-            'extra_groups' => $extralist,
+            'extra_groups' => array_values($extragroups),
+            'missing_dispensa' => $missingdispensa,
+            'missing_h5p' => $missingh5p,
+            'requires_extra_review' => $hasactionableextra && ($missingdispensa || $missingh5p || empty($modules)),
         ];
-
-        return self::set_scan_cache($cachekey, $dir, $payload);
     }
 
     /**
@@ -977,7 +1173,8 @@ class local_coursegenerator_manager {
         string $modtitle,
         string $modrel,
         array &$extragroups,
-        array $availablemods
+        array $availablemods,
+        bool $issubjectroot = false
     ): array {
         $files = self::list_all_non_hidden_files($dir);
         if (empty($files)) {
@@ -988,7 +1185,7 @@ class local_coursegenerator_manager {
             'video' => [],
             'dispensa' => [],
             'slides' => [],
-            'pdf' => [],
+            'other' => [],
             'h5p' => [],
         ];
 
@@ -999,7 +1196,7 @@ class local_coursegenerator_manager {
             $fhash = (@filesize($fullfile) <= 5242880) ? (string)@sha1_file($fullfile) : '';
             $cls = self::classify_standard_file($file);
 
-            if ($cls['standard']) {
+            if ($cls['standard'] && !$issubjectroot) {
                 if ($cls['role'] === 'video') {
                     $name = ($partnum !== '') ? 'parte ' . $partnum : pathinfo($file, PATHINFO_FILENAME);
                     $buckets['video'][] = [
@@ -1009,6 +1206,8 @@ class local_coursegenerator_manager {
                         'name' => $name,
                         'filename' => $file,
                         'relpath' => $filerel,
+                        'dir_relpath' => $relpath,
+                        'partnum' => $partnum,
                         'hash' => $fhash,
                     ];
                 } else if ($cls['role'] === 'dispensa') {
@@ -1019,6 +1218,8 @@ class local_coursegenerator_manager {
                         'name' => 'dispensa',
                         'filename' => $file,
                         'relpath' => $filerel,
+                        'dir_relpath' => $relpath,
+                        'partnum' => $partnum,
                         'hash' => $fhash,
                     ];
                 } else if ($cls['role'] === 'slides') {
@@ -1029,6 +1230,8 @@ class local_coursegenerator_manager {
                         'name' => 'slides',
                         'filename' => $file,
                         'relpath' => $filerel,
+                        'dir_relpath' => $relpath,
+                        'partnum' => $partnum,
                         'hash' => $fhash,
                     ];
                 } else if ($cls['role'] === 'h5p') {
@@ -1046,35 +1249,29 @@ class local_coursegenerator_manager {
                         'name' => implode(' ', $parts),
                         'filename' => $file,
                         'relpath' => $filerel,
+                        'dir_relpath' => $relpath,
+                        'partnum' => $partnum,
                         'hash' => $fhash,
                     ];
                 }
                 continue;
             }
 
-            // Extra / non-standard files:
-            // Keep clean extra PDFs/H5Ps in extra_groups? Wait: what about existing extra PDFs/H5Ps
-            // like "Esercizi fine modulo.pdf" or "Flashcards_Funzioni_fine_modulo.h5p"?
-            // Let's group ALL non-standard files in $extragroups so the user sees them,
-            // AND for backwards convenience, also include standard extra PDFs/H5Ps?
-            // Wait: the user specifically asked:
-            // "per quanto riguarda le risorse diverse nel mio standard cartella dovrebbe avvisare che ci sono
-            // i file nella cartella ma non è previsto l'utilizzo e confermare, con spunta, se ignorarli o no,
-            // e se no chiedere come usare in base al tipo..."
-            // So putting ALL non-standard files into `extra_groups` with smart suggested defaults
-            // (and letting user either click "Ignora tutti i non previsti" or enable/configure any group)
-            // satisfies this exact requirement!
+            // Extra / non-standard files grouped homogeneously (keeping exact dir_relpath & subject-root flag).
             $sig = self::compute_file_group_signature($file);
             $gkey = $sig['key'];
+            $isignorednoise = ($cls['role'] === 'extra_pdf_lezione')
+                || in_array($ext, ['vtt', 'srt', 'json', 'txt'], true);
+
             if (!isset($extragroups[$gkey])) {
                 $sug = self::suggest_for_extension($sig['ext'], $sig['sample_base'], $availablemods);
-                // In Standard mode, extra files are flagged as "non previsti", default to ignore until user confirms or selects.
                 $extragroups[$gkey] = [
                     'key' => $gkey,
                     'pattern' => $sig['pattern'],
                     'ext' => $sig['ext'],
                     'category' => $sug['category'],
                     'action' => 'ignore',
+                    'requires_review' => !$isignorednoise && in_array($sug['category'], ['pdf', 'h5p', 'video', 'audio', 'image', 'archive', 'text'], true),
                     'suggested_modtype' => $sug['suggested_modtype'],
                     'modtype' => $sug['suggested_modtype'],
                     'storage' => $sug['suggested_storage'],
@@ -1082,7 +1279,7 @@ class local_coursegenerator_manager {
                     'reason' => $sug['reason'],
                     'title_rule' => 'filename_clean',
                     'custom_title' => '',
-                    'placement' => 'end_of_module',
+                    'placement' => 'in_folder',
                     'count' => 0,
                     'files' => [],
                 ];
@@ -1092,19 +1289,24 @@ class local_coursegenerator_manager {
             $extragroups[$gkey]['files'][] = [
                 'filename' => $file,
                 'relpath' => $filerel,
+                'dir_relpath' => $relpath,
                 'module_relpath' => $modrel,
                 'module_title' => $modtitle,
                 'modnum' => $modnum,
                 'partnum' => $partnum,
                 'foldername' => basename($dir),
+                'is_subject_root' => $issubjectroot,
+                'hash' => $fhash,
+                'selected' => true,
             ];
         }
 
+        // Order inside folder: video -> dispensa -> slides -> other -> h5p (test always last).
         return array_merge(
             $buckets['video'],
             $buckets['dispensa'],
             $buckets['slides'],
-            $buckets['pdf'],
+            $buckets['other'],
             $buckets['h5p']
         );
     }
@@ -1152,7 +1354,7 @@ class local_coursegenerator_manager {
                 }
                 $full = $curdir . '/' . $entry;
                 if (is_dir($full)) {
-                    if (strtolower($entry) === 'slides') {
+                    if (self::is_ignored_dir_name($entry)) {
                         continue;
                     }
                     $dirs[] = $entry;
@@ -1373,17 +1575,35 @@ class local_coursegenerator_manager {
                     'name' => $actname,
                     'filename' => $filename,
                     'relpath' => $frel,
+                    'dir_relpath' => $f['dir_relpath'] ?? dirname($frel),
                     'hash' => $fhash,
                     'enabled' => true,
                 ];
             }
         }
 
-        // Sort modules and activities cleanly.
+        // Sort modules and activities cleanly (keeping folders grouped and H5P tests last).
+        $typeprio = ['video' => 1, 'audio' => 1, 'dispensa' => 2, 'pdf' => 2, 'slides' => 3, 'h5p' => 9];
         $out = [];
         foreach ($subjects as $s) {
             $mods = array_values($s['modules']);
             usort($mods, fn($a, $b) => strnatcasecmp($a['title'], $b['title']));
+            foreach ($mods as &$m) {
+                usort($m['activities'], function($a, $b) use ($typeprio) {
+                    $da = (string)($a['dir_relpath'] ?? '');
+                    $db = (string)($b['dir_relpath'] ?? '');
+                    if ($da !== $db) {
+                        return strnatcasecmp($da, $db);
+                    }
+                    $pa = $typeprio[$a['type'] ?? ''] ?? 5;
+                    $pb = $typeprio[$b['type'] ?? ''] ?? 5;
+                    if ($pa !== $pb) {
+                        return $pa <=> $pb;
+                    }
+                    return strnatcasecmp($a['filename'] ?? '', $b['filename'] ?? '');
+                });
+            }
+            unset($m);
             $s['modules'] = $mods;
             $out[] = $s;
         }
@@ -1451,7 +1671,7 @@ class local_coursegenerator_manager {
         }
         $dirs = [];
         foreach ($entries as $entry) {
-            if ($entry === '.' || $entry === '..' || $entry[0] === '.' || strtolower($entry) === 'slides') {
+            if (self::is_ignored_dir_name($entry)) {
                 continue;
             }
             if (is_dir($dir . '/' . $entry)) {
@@ -1711,6 +1931,297 @@ class local_coursegenerator_manager {
     }
 
     /**
+     * Delete a top-level section (Subject) or a delegated subsection (Module) from an existing course.
+     */
+    public static function delete_course_target(int $courseid, string $targettype, int $targetid): array {
+        global $DB, $CFG;
+
+        require_once($CFG->dirroot . '/course/lib.php');
+        \core_php_time_limit::raise(0);
+
+        $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        if ($targettype === 'section') {
+            $sec = $DB->get_record('course_sections', ['id' => $targetid, 'course' => $courseid]);
+            if (!$sec || !empty($sec->component) || (int)$sec->section === 0) {
+                return ['ok' => false, 'error' => 'Sezione non valida o non eliminabile (la sezione 0 non può essere eliminata).'];
+            }
+            $modinfo = get_fast_modinfo($course);
+            $secinfo = $modinfo->get_section_info((int)$sec->section);
+            if (!$secinfo) {
+                return ['ok' => false, 'error' => 'Sezione non trovata nella cache del corso.'];
+            }
+            $deleted = course_delete_section($course, $secinfo, true, false);
+            if (!$deleted) {
+                return ['ok' => false, 'error' => 'Impossibile eliminare la sezione dal formato del corso.'];
+            }
+            rebuild_course_cache($courseid, true);
+        } else if ($targettype === 'subsection') {
+            $cm = $DB->get_record('course_modules', ['id' => $targetid, 'course' => $courseid]);
+            if (!$cm) {
+                return ['ok' => false, 'error' => 'Modulo (sottosezione) non trovato nel corso.'];
+            }
+            course_delete_module($cm->id);
+            rebuild_course_cache($courseid, true);
+        } else {
+            return ['ok' => false, 'error' => 'Tipo di destinazione non valido.'];
+        }
+
+        return [
+            'ok' => true,
+            'structure' => self::get_course_structure($courseid),
+        ];
+    }
+
+    /**
+     * Quick differential scan: compare an existing course against repository folders (inferred from existing links
+     * or explicitly passed) and return only missing/new subjects, modules, and activities pre-mapped to the course.
+     */
+    public static function diff_course_against_repo(int $courseid, string $repopath, array $explicitpaths = []): array {
+        $struct = self::get_course_structure($courseid);
+        if (isset($struct['error'])) {
+            return $struct;
+        }
+
+        $refs = array_keys($struct['existing_refs'] ?? []);
+        $hashes = $struct['existing_hashes'] ?? [];
+        $sections = $struct['sections'] ?? [];
+
+        // Infer unique subject/year root paths from linked repository references when explicit paths are not supplied.
+        $candidatepaths = [];
+        foreach ($explicitpaths as $ep) {
+            $ep = trim(str_replace('\\', '/', (string)$ep), '/');
+            if ($ep !== '') {
+                $candidatepaths[$ep] = true;
+            }
+        }
+        if (empty($candidatepaths)) {
+            foreach ($refs as $ref) {
+                $segs = array_values(array_filter(explode('/', trim($ref, '/')), fn($s) => $s !== ''));
+                if (count($segs) < 2) {
+                    continue;
+                }
+                // Walk up until we hit the folder just above a module-like directory (or year directory).
+                $chosen = '';
+                for ($i = 0; $i < count($segs) - 1; $i++) {
+                    if (self::is_module_like_dirname($segs[$i + 1])) {
+                        $chosen = implode('/', array_slice($segs, 0, $i + 1));
+                        break;
+                    }
+                    if (self::is_year_dirname($segs[$i])) {
+                        $chosen = implode('/', array_slice($segs, 0, $i + 1));
+                        break;
+                    }
+                }
+                if ($chosen === '') {
+                    $chosen = $segs[0];
+                }
+                if (self::resolve_safe_path($repopath, $chosen) !== null) {
+                    $candidatepaths[$chosen] = true;
+                }
+            }
+        }
+
+        if (empty($candidatepaths)) {
+            return [
+                'error' => 'Nessun percorso repository collegato trovato nel corso. Seleziona manualmente una o più cartelle dall\'albero qui sotto e poi usa "Deseleziona risorse già presenti".',
+            ];
+        }
+
+        // Collapse overlapping paths (e.g. if both "afm/eco_azi" and "afm/eco_azi/01" exist, keep parent or unique children).
+        $paths = array_keys($candidatepaths);
+        sort($paths);
+        $deduppaths = [];
+        foreach ($paths as $p) {
+            $covered = false;
+            foreach ($deduppaths as $kept) {
+                if (strpos($p, $kept . '/') === 0) {
+                    $covered = true;
+                    break;
+                }
+            }
+            if (!$covered) {
+                $deduppaths[] = $p;
+            }
+        }
+
+        $refsmap = $struct['existing_refs'] ?? [];
+        $normstr = function(string $s): string {
+            $s = mb_strtolower(trim($s), 'UTF-8');
+            $s = preg_replace('/\s+/u', ' ', $s);
+            return $s;
+        };
+
+        $diffsubjects = [];
+        $skippedexisting = 0;
+        $newactscount = 0;
+
+        foreach ($deduppaths as $cpath) {
+            $scan = self::inspect_folder($repopath, $cpath, true);
+            if (!empty($scan['error'])) {
+                continue;
+            }
+            $scannedsubjects = !empty($scan['subjects']) ? $scan['subjects'] : [[
+                'subject_name' => $scan['subject_name'] ?? self::guess_subject_name($cpath),
+                'relpath' => $scan['relpath'] ?? $cpath,
+                'fingerprint' => $scan['fingerprint'] ?? '',
+                'modules' => $scan['modules'] ?? [],
+                'extra_groups' => $scan['extra_groups'] ?? [],
+                'missing_dispensa' => false,
+                'missing_h5p' => false,
+                'requires_extra_review' => false,
+            ]];
+
+            foreach ($scannedsubjects as $subj) {
+                // Match existing top section by normalized title or existing activity ref prefix.
+                $subjnorm = $normstr($subj['subject_name']);
+                $matchedsec = null;
+                foreach ($sections as $sec) {
+                    if ((int)$sec['sectionnum'] === 0) {
+                        continue;
+                    }
+                    if ($normstr($sec['name']) === $subjnorm) {
+                        $matchedsec = $sec;
+                        break;
+                    }
+                }
+                if ($matchedsec === null && !empty($subj['relpath'])) {
+                    $pref = trim($subj['relpath'], '/') . '/';
+                    foreach ($sections as $sec) {
+                        if ((int)$sec['sectionnum'] === 0) {
+                            continue;
+                        }
+                        $foundref = false;
+                        foreach ($sec['activities'] as $a) {
+                            foreach ($a['refs'] as $r) {
+                                if (strpos($r, $pref) === 0) {
+                                    $foundref = true;
+                                    break 2;
+                                }
+                            }
+                        }
+                        if (!$foundref) {
+                            foreach ($sec['subsections'] as $sub) {
+                                foreach ($sub['activities'] as $a) {
+                                    foreach ($a['refs'] as $r) {
+                                        if (strpos($r, $pref) === 0) {
+                                            $foundref = true;
+                                            break 3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ($foundref) {
+                            $matchedsec = $sec;
+                            break;
+                        }
+                    }
+                }
+
+                $newmodules = [];
+                foreach (($subj['modules'] ?? []) as $mod) {
+                    $modnorm = $normstr($mod['title']);
+                    $modnum = (string)($mod['modnum'] ?? '');
+                    $matchedsub = null;
+                    if ($matchedsec !== null) {
+                        foreach (($matchedsec['subsections'] ?? []) as $sub) {
+                            $subnorm = $normstr($sub['name']);
+                            if ($subnorm === $modnorm || ($modnum !== '' && preg_match('/^modulo\s*0*' . preg_quote($modnum, '/') . '\b/i', $subnorm))) {
+                                $matchedsub = $sub;
+                                break;
+                            }
+                        }
+                    }
+
+                    $missingacts = [];
+                    foreach (($mod['activities'] ?? []) as $act) {
+                        $r = ltrim(str_replace('\\', '/', (string)($act['relpath'] ?? '')), '/');
+                        $h = (string)($act['hash'] ?? '');
+                        $exists = ($r !== '' && isset($refsmap[$r])) || ($h !== '' && isset($hashes[$h]));
+                        if (!$exists && $matchedsub !== null) {
+                            $actnamelow = $normstr($act['name'] ?? '');
+                            $actfilelow = $normstr($act['filename'] ?? '');
+                            foreach ($matchedsub['activities'] as $ea) {
+                                if ($normstr($ea['name']) === $actnamelow) {
+                                    $exists = true;
+                                    break;
+                                }
+                                foreach ($ea['filenames'] ?? [] as $fn) {
+                                    if ($normstr($fn) === $actfilelow) {
+                                        $exists = true;
+                                        break 2;
+                                    }
+                                }
+                            }
+                        }
+                        if ($exists) {
+                            $skippedexisting++;
+                        } else {
+                            $act['enabled'] = true;
+                            $missingacts[] = $act;
+                            $newactscount++;
+                        }
+                    }
+
+                    if (!empty($missingacts)) {
+                        $newmodules[] = [
+                            'title' => $mod['title'],
+                            'relpath' => $mod['relpath'],
+                            'modnum' => $mod['modnum'] ?? '',
+                            'target_sectionnum' => $matchedsub ? (int)$matchedsub['sectionnum'] : -1,
+                            'enabled' => true,
+                            'expanded' => true,
+                            'activities' => $missingacts,
+                        ];
+                    }
+                }
+
+                // Filter extra_groups to only files not already in the course.
+                $newextras = [];
+                foreach (($subj['extra_groups'] ?? []) as $eg) {
+                    $missingfiles = [];
+                    foreach (($eg['files'] ?? []) as $ef) {
+                        $r = ltrim(str_replace('\\', '/', (string)($ef['relpath'] ?? '')), '/');
+                        $h = (string)($ef['hash'] ?? '');
+                        if (($r !== '' && isset($refsmap[$r])) || ($h !== '' && isset($hashes[$h]))) {
+                            $skippedexisting++;
+                        } else {
+                            $missingfiles[] = $ef;
+                        }
+                    }
+                    if (!empty($missingfiles)) {
+                        $eg['files'] = $missingfiles;
+                        $eg['count'] = count($missingfiles);
+                        $newextras[] = $eg;
+                    }
+                }
+
+                if (!empty($newmodules) || !empty($newextras)) {
+                    $diffsubjects[] = [
+                        'subject_name' => $subj['subject_name'],
+                        'relpath' => $subj['relpath'],
+                        'fingerprint' => $subj['fingerprint'] ?? '',
+                        'target_sectionnum' => $matchedsec ? (int)$matchedsec['sectionnum'] : -1,
+                        'modules' => $newmodules,
+                        'extra_groups' => $newextras,
+                        'missing_dispensa' => $subj['missing_dispensa'] ?? false,
+                        'missing_h5p' => $subj['missing_h5p'] ?? false,
+                        'requires_extra_review' => !empty($newextras) && ($subj['requires_extra_review'] ?? false),
+                    ];
+                }
+            }
+        }
+
+        return [
+            'ok' => true,
+            'scanned_paths' => $deduppaths,
+            'subjects' => $diffsubjects,
+            'new_activities_count' => $newactscount,
+            'skipped_existing_count' => $skippedexisting,
+        ];
+    }
+
+    /**
      * Queue a background course creation or update job using Moodle adhoc_task.
      */
     public static function queue_generation_job(
@@ -1727,6 +2238,11 @@ class local_coursegenerator_manager {
 
         $totalitems = 0;
         foreach ($subjectsplan as $subj) {
+            foreach (($subj['root_activities'] ?? []) as $ract) {
+                if (!empty($ract['enabled'])) {
+                    $totalitems++;
+                }
+            }
             foreach (($subj['modules'] ?? []) as $mod) {
                 if (empty($mod['enabled'])) {
                     continue;
@@ -2032,7 +2548,8 @@ class local_coursegenerator_manager {
         foreach ($subjectsplan as $subj) {
             $subjtitle = trim((string)($subj['title'] ?? ''));
             $modules = $subj['modules'] ?? [];
-            if ($subjtitle === '' || empty($modules)) {
+            $rootacts = array_values(array_filter(($subj['root_activities'] ?? []), fn($a) => !empty($a['enabled'])));
+            if ($subjtitle === '' || (empty($modules) && empty($rootacts))) {
                 continue;
             }
 
@@ -2047,12 +2564,12 @@ class local_coursegenerator_manager {
                 }
                 return false;
             });
-            if (empty($enabledmodules)) {
+            if (empty($enabledmodules) && empty($rootacts)) {
                 continue;
             }
 
             // Target top-level section: existing sectionnum, or lazy-created new section when actually needed.
-            $targettopsecnum = 0;
+            $targettopsecnum = -1;
             $existingsecnum = isset($subj['target_sectionnum']) ? (int)$subj['target_sectionnum'] : -1;
             $targetposition = isset($subj['target_position']) ? (int)$subj['target_position'] : 0;
             if (!$isnewcourse && $existingsecnum >= 0) {
@@ -2066,7 +2583,7 @@ class local_coursegenerator_manager {
             }
 
             $ensuretopsection = function() use ($DB, $courseid, $subjtitle, $targetposition, &$targettopsecnum, &$nextsecnum): int {
-                if ($targettopsecnum > 0) {
+                if ($targettopsecnum >= 0) {
                     return $targettopsecnum;
                 }
                 $createpos = ($targetposition > 0) ? $targetposition : $nextsecnum;
@@ -2079,6 +2596,51 @@ class local_coursegenerator_manager {
 
             if ($isnewcourse) {
                 $ensuretopsection();
+            }
+
+            // Insert root-level subject activities directly inside the subject section (outside module subsections).
+            foreach ($rootacts as $ract) {
+                $rsec = $ensuretopsection();
+                $rname = trim((string)($ract['name'] ?? 'Risorsa'));
+                $rtype = (string)($ract['type'] ?? 'pdf');
+                $rmodtype = (string)($ract['modtype'] ?? '');
+                $rstorage = (string)($ract['storage'] ?? '');
+                $rrelpath = (string)($ract['relpath'] ?? '');
+                $rfilename = (string)($ract['filename'] ?? basename($rrelpath));
+                $rfullpath = self::resolve_safe_path($repopath, $rrelpath);
+                if ($rfullpath === null || !is_file($rfullpath)) {
+                    $result['messages'][] = "File non trovato: {$rrelpath}";
+                    continue;
+                }
+                if ($rmodtype === '') {
+                    $rmodtype = ($rtype === 'video' || $rtype === 'audio' || $rtype === 'image')
+                        ? 'label'
+                        : ($rtype === 'h5p' && !empty($modids['h5pactivity']) ? 'h5pactivity' : 'resource');
+                }
+                if ($rstorage === '') {
+                    $rstorage = in_array($rmodtype, ['h5pactivity', 'scorm', 'imscp', 'page'], true) ? 'embedded' : 'linked';
+                }
+                if (empty($modids[$rmodtype])) {
+                    $rmodtype = !empty($modids['resource']) ? 'resource' : 'label';
+                }
+                self::create_activity_by_type(
+                    $courserecord,
+                    $rsec,
+                    $modids[$rmodtype],
+                    $rmodtype,
+                    $rname,
+                    $rfilename,
+                    $rrelpath,
+                    $rfullpath,
+                    $repoid,
+                    ($rstorage === 'linked'),
+                    $result,
+                    null
+                );
+                $result['files_processed']++;
+                if ($progresscb !== null) {
+                    $progresscb($result['files_processed'], "{$subjtitle} → {$rname}");
+                }
             }
 
             foreach ($enabledmodules as $mod) {
@@ -2106,7 +2668,7 @@ class local_coursegenerator_manager {
                     if ($existingmodsec) {
                         $targetmodsecnum = (int)$existingmodsec->section;
                     }
-                } else if (!$isnewcourse && $existingmodsecnum === -2) {
+                } else if ($existingmodsecnum === -2) {
                     $targetmodsecnum = $ensuretopsection();
                 } else if (!$allactsoverridden && $subsectioninstalled && !empty($modids['subsection'])) {
                     $parentsecnum = $ensuretopsection();
@@ -2658,7 +3220,7 @@ class local_coursegenerator_manager {
         if ($provider === 'core_ai') {
             return self::has_core_ai_text_provider();
         }
-        if ($apikey !== '' || ($endpoint !== '' && $provider === 'openai')) {
+        if ($apikey !== '' || ($endpoint !== '' && in_array($provider, ['openai', 'openai_compat'], true))) {
             return true;
         }
         if ($provider === 'auto') {
@@ -3569,8 +4131,12 @@ class local_coursegenerator_manager {
                 $provider = 'anthropic';
             } else if (stripos($endpoint, 'generativelanguage.googleapis.com') !== false || strpos($apikey, 'AIza') === 0) {
                 $provider = 'gemini';
+            } else if (stripos($endpoint, 'openrouter.ai') !== false || strpos($apikey, 'sk-or-') === 0) {
+                $provider = 'openrouter';
+            } else if (stripos($endpoint, 'z.ai') !== false || stripos($endpoint, 'bigmodel.cn') !== false) {
+                $provider = 'zai';
             } else {
-                $provider = 'openai';
+                $provider = $endpoint !== '' ? 'openai_compat' : 'openai';
             }
         }
 
@@ -3579,6 +4145,16 @@ class local_coursegenerator_manager {
         $headers = ['Content-Type: application/json'];
         $url = '';
         $payload = [];
+
+        $normalizechaturl = function(string $rawurl): string {
+            $u = rtrim(trim($rawurl), '/');
+            if ($u !== '' && !preg_match('~/(chat/completions|messages|generateContent)$~i', $u)) {
+                if (preg_match('~/(v\d+|api/v\d+|api/paas/v\d+)$~i', $u)) {
+                    $u .= '/chat/completions';
+                }
+            }
+            return $u;
+        };
 
         if ($provider === 'gemini') {
             if ($model === '') {
@@ -3593,7 +4169,7 @@ class local_coursegenerator_manager {
             $payload = [
                 'systemInstruction' => ['parts' => [['text' => $systemprompt]]],
                 'contents' => [['role' => 'user', 'parts' => [['text' => $userprompt]]]],
-                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 80],
+                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 150],
             ];
         } else if ($provider === 'anthropic') {
             if ($model === '') {
@@ -3606,16 +4182,38 @@ class local_coursegenerator_manager {
             $headers[] = 'anthropic-version: 2023-06-01';
             $payload = [
                 'model' => $model,
-                'max_tokens' => 80,
+                'max_tokens' => 150,
                 'temperature' => 0.2,
                 'system' => $systemprompt,
                 'messages' => [['role' => 'user', 'content' => $userprompt]],
             ];
         } else {
-            if ($model === '') {
-                $model = 'gpt-4o-mini';
+            if ($provider === 'openrouter') {
+                if ($model === '') {
+                    $model = 'openrouter/free';
+                }
+                $url = $endpoint !== '' ? $normalizechaturl($endpoint) : 'https://openrouter.ai/api/v1/chat/completions';
+                $headers[] = 'HTTP-Referer: ' . $CFG->wwwroot;
+                $headers[] = 'X-Title: Moodle Course Generator';
+            } else if ($provider === 'zai') {
+                if ($model === '') {
+                    $model = 'glm-4.5-light';
+                }
+                $url = $endpoint !== '' ? $normalizechaturl($endpoint) : 'https://api.z.ai/api/paas/v4/chat/completions';
+            } else if ($provider === 'openai_compat') {
+                if ($model === '') {
+                    $model = 'llama3.1';
+                }
+                if ($endpoint === '') {
+                    return ['ok' => false, 'not_configured' => true, 'error' => 'Inserisci l\'URL dell\'endpoint OpenAI-compatibile nelle impostazioni del plugin.'];
+                }
+                $url = $normalizechaturl($endpoint);
+            } else {
+                if ($model === '') {
+                    $model = 'gpt-4o-mini';
+                }
+                $url = $endpoint !== '' ? $normalizechaturl($endpoint) : 'https://api.openai.com/v1/chat/completions';
             }
-            $url = $endpoint !== '' ? $endpoint : 'https://api.openai.com/v1/chat/completions';
             if ($apikey !== '') {
                 $headers[] = 'Authorization: Bearer ' . $apikey;
             }
@@ -3626,7 +4224,7 @@ class local_coursegenerator_manager {
                     ['role' => 'user', 'content' => $userprompt],
                 ],
                 'temperature' => 0.2,
-                'max_tokens' => 80,
+                'max_tokens' => 150,
             ];
         }
 
@@ -3637,18 +4235,22 @@ class local_coursegenerator_manager {
         ]);
 
         if ($curl->get_errno()) {
-            return ['ok' => false, 'error' => 'Errore connessione LLM: ' . $curl->error];
+            return ['ok' => false, 'error' => 'Errore connessione LLM (' . $url . '): ' . $curl->error];
         }
         $info = $curl->get_info();
         $httpcode = (int)($info['http_code'] ?? 0);
         $decoded = json_decode((string)$rawresp, true);
 
         if ($httpcode >= 400 || !is_array($decoded)) {
-            $errmsg = $decoded['error']['message'] ?? ($decoded['error'] ?? ('HTTP ' . $httpcode));
+            $errmsg = $decoded['error']['message'] ?? ($decoded['error'] ?? null);
+            if ($errmsg === null) {
+                $snippet = trim(strip_tags((string)$rawresp));
+                $errmsg = 'HTTP ' . $httpcode . ($snippet !== '' ? ' (' . mb_substr($snippet, 0, 120) . ')' : '');
+            }
             if (is_array($errmsg)) {
                 $errmsg = json_encode($errmsg);
             }
-            return ['ok' => false, 'error' => 'Risposta API LLM non valida: ' . $errmsg];
+            return ['ok' => false, 'error' => 'Risposta API LLM non valida [' . $provider . ']: ' . $errmsg];
         }
 
         $text = '';

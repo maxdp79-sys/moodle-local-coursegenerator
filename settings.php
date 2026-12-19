@@ -38,13 +38,13 @@ if ($hassiteconfig) {
     );
 
     if ($ADMIN->fulltree) {
-        global $DB;
+        global $DB, $CFG;
 
         $settings->add(new admin_setting_configtext(
             'local_coursegenerator/repopath',
             get_string('repository_path', 'local_coursegenerator'),
             get_string('repository_path_desc', 'local_coursegenerator'),
-            $CFG->dataroot . '/repository',
+            rtrim((string)$CFG->dataroot, '/') . '/repository',
             PARAM_PATH
         ));
 
@@ -82,6 +82,14 @@ if ($hassiteconfig) {
             ));
         }
 
+        $settings->add(new admin_setting_configtext(
+            'local_coursegenerator/cleanupdays',
+            get_string('cleanupdays', 'local_coursegenerator'),
+            get_string('cleanupdays_desc', 'local_coursegenerator'),
+            14,
+            PARAM_INT
+        ));
+
         $settings->add(new admin_setting_heading(
             'local_coursegenerator/llm_heading',
             get_string('llm_heading', 'local_coursegenerator'),
@@ -90,11 +98,14 @@ if ($hassiteconfig) {
 
         $provideroptions = [
             'none' => get_string('llm_provider_none', 'local_coursegenerator'),
-            'auto' => 'Automatico (Plugin API o Moodle core_ai)',
-            'core_ai' => 'Moodle AI subsystem (core_ai)',
-            'openai' => 'OpenAI / Endpoint compatibile (OpenAI, Ollama, Groq, OpenRouter)',
+            'openrouter' => 'OpenRouter (consigliato — piano free / multi-modello)',
+            'openai' => 'OpenAI (endpoint ufficiale api.openai.com)',
+            'openai_compat' => 'OpenAI-compatibile (locale o esterno: Ollama, LM Studio, Groq, vLLM)',
+            'zai' => 'Z.ai / GLM (glm-4.5-light — piano free)',
             'gemini' => 'Google Gemini API',
             'anthropic' => 'Anthropic Claude API',
+            'core_ai' => 'Moodle AI subsystem (core_ai)',
+            'auto' => 'Automatico (Plugin API o Moodle core_ai)',
         ];
         $settings->add(new admin_setting_configselect(
             'local_coursegenerator/llm_provider',
