@@ -129,13 +129,17 @@ class generate_course_task extends \core\task\adhoc_task {
             if (!empty($delres['ok'])) {
                 $deletedcount = (int)($delres['deleted_count'] ?? 1);
                 $label = $targetname !== '' ? " \"{$targetname}\"" : '';
+                $msg = "Eliminazione completata:{$label} ({$deletedcount} elementi rimossi).";
+                if (!empty($delres['messages'])) {
+                    $msg .= ' Avvisi: ' . implode(' | ', $delres['messages']);
+                }
                 $DB->update_record('local_coursegenerator_jobs', (object)[
                     'id' => $jobid,
                     'courseid' => $targetcourseid,
                     'status' => 'completed',
                     'total_items' => max(1, (int)$job->total_items),
                     'processed_items' => max(1, $deletedcount),
-                    'progress_message' => \core_text::substr("Eliminazione completata:{$label} ({$deletedcount} elementi rimossi).", 0, 250),
+                    'progress_message' => \core_text::substr($msg, 0, 250),
                     'timemodified' => time(),
                 ]);
             } else {

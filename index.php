@@ -79,6 +79,8 @@ if (data_submitted() && confirm_sesskey()) {
     } else if ($actionmode === 'update') {
         if ($targetcourseid <= 0 || !isset($existingcourses[$targetcourseid])) {
             $notification = $OUTPUT->notification('Seleziona un corso esistente valido da aggiornare.', 'notifyproblem');
+        } else if ($DB->record_exists_select('local_coursegenerator_jobs', "courseid = ? AND actionmode = 'delete' AND status IN ('pending', 'running')", [$targetcourseid])) {
+            $notification = $OUTPUT->notification('È in corso una rimozione in background su questo corso. Attendi il completamento dell\'elaborazione e poi riapri la modifica prima di inserire nuovi elementi.', 'notifyproblem');
         } else {
             $targetlabel = $existingcourses[$targetcourseid]->fullname;
             $jobid = local_coursegenerator_manager::queue_generation_job(
@@ -522,6 +524,12 @@ if ($saveddraft !== null):
         if (quickDiffBtn) {
             quickDiffBtn.disabled = (curCid <= 0 || locked || existingCourseBusy);
         }
+        if (submitBtn && getActionMode() === 'update') {
+            submitBtn.disabled = locked || existingCourseBusy;
+            submitBtn.textContent = locked
+                ? 'Eliminazione in corso — attendi prima di inserire'
+                : 'Avvia Aggiornamento Corso in Background';
+        }
     }
 
     async function refreshExistingCourseStructure(cid) {
@@ -586,8 +594,9 @@ if ($saveddraft !== null):
             return;
         }
         bulkDeleteBar.style.setProperty('display', 'flex', 'important');
-        bulkDeleteText.innerHTML = '<strong>' + selectedDeleteTargets.length + '</strong> elementi selezionati per eliminazione batch: <small>' +
-            escHtml(selectedDeleteTargets.slice(0, 4).map(t => t.name).join(', ')) + (selectedDeleteTargets.length > 4 ? '…' : '') + '</small>';
+        bulkDeleteText.innerHTML = '<strong>' + selectedDeleteTargets.length + '</strong> elementi selezionati da rimuovere: <small>' +
+            escHtml(selectedDeleteTargets.slice(0, 4).map(t => t.name).join(', ')) + (selectedDeleteTargets.length > 4 ? '…' : '') +
+            '</small> — <span class="text-muted">Approva ed esegui la rimozione prima di inserire nuovi elementi.</span>';
         if (bulkDeleteRunBtn) bulkDeleteRunBtn.disabled = locked;
     }
 
@@ -691,10 +700,12 @@ if ($saveddraft !== null):
             if (resp.ok && resp.queued && resp.jobid) {
                 activeDeleteJobId = resp.jobid;
                 activeDeleteCourseId = cid;
+                selectedDeleteTargets = [];
                 if (activeUpdateTarget) {
                     activeUpdateTarget = null;
                     updateActiveTargetBanner();
                 }
+                updateBulkDeleteBar();
                 setJobsExpanded(true);
                 updateExistingCourseLockBanner();
                 renderExistingCourseTree();
@@ -1044,7 +1055,7 @@ if ($saveddraft !== null):
                         const rect = secCard.getBoundingClientRect();
                         secCard.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
                         secCard.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
-                    } else if ((existingDragState.type === 'subsection' || existingDragState.type === 'activity') && e.target.closest('.bg-light, .bg-success')) {
+                    } else if (existingDragState.type === 'subsection' || existingDragState.type === 'activity') {
                         e.preventDefault();
                         secHead.classList.add('cg-drag-over');
                     }
@@ -1590,9 +1601,14 @@ if ($saveddraft !== null):
         // Track active/completed background deletion jobs for the selected course and auto-refresh structure.
         const activeDel = jobs.find(j => j.actionmode === 'delete' && (j.status === 'pending' || j.status === 'running'));
         if (activeDel) {
+            const changed = (activeDeleteJobId !== activeDel.id || activeDeleteCourseId !== (activeDel.courseid || 0));
             activeDeleteJobId = activeDel.id;
             activeDeleteCourseId = activeDel.courseid || 0;
             updateExistingCourseLockBanner();
+            updateBulkDeleteBar();
+            if (changed) {
+                renderExistingCourseTree();
+            }
         } else if (activeDeleteJobId > 0) {
             const finishedDel = jobs.find(j => j.id === activeDeleteJobId);
             const refreshCid = activeDeleteCourseId;
@@ -1602,6 +1618,7 @@ if ($saveddraft !== null):
                 refreshExistingCourseStructure(refreshCid);
             } else {
                 updateExistingCourseLockBanner();
+                updateBulkDeleteBar();
             }
         }
 
@@ -1951,6 +1968,9 @@ if ($saveddraft !== null):
                 return aRoot ? 1 : -1;
             }
             if (da !== db) {
+                // Keep parent-folder files (e.g. "Esercizi di fine unità/modulo.pdf") after their child part folders.
+                if (da && db && db.indexOf(da + '/') === 0) return 1;
+                if (da && db && da.indexOf(db + '/') === 0) return -1;
                 return da.localeCompare(db, undefined, { numeric: true, sensitivity: 'base' });
             }
             const ra = typeRank[a.type] || 50;
@@ -3216,9 +3236,14 @@ if ($saveddraft !== null):
             alert('Seleziona un corso esistente da aggiornare.');
             return;
         }
+        if (mode === 'update' && selectedDeleteTargets.length > 0) {
+            e.preventDefault();
+            alert('Hai ' + selectedDeleteTargets.length + ' elementi selezionati per l\'eliminazione. Esegui prima la rimozione (o deselezionali), attendi il completamento dell\'elaborazione e poi riapri la modifica per inserire nuovi contenuti.');
+            return;
+        }
         if (mode === 'update' && activeDeleteJobId > 0 && activeDeleteCourseId === (parseInt(targetCourseSelect.value, 10) || 0)) {
             e.preventDefault();
-            alert('È in corso un\'eliminazione su questo corso (Job #' + activeDeleteJobId + '). Attendi il completamento e l\'aggiornamento automatico prima di avviare altre modifiche.');
+            alert('È in corso un\'eliminazione su questo corso (Job #' + activeDeleteJobId + '). Attendi il completamento e riapri la modifica prima di avviare nuovi inserimenti.');
             return;
         }
         const unreviewedSubj = selectedPlan.find(function(s) {

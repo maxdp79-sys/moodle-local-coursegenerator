@@ -33,14 +33,12 @@ class cleanup_task extends \core\task\scheduled_task {
     }
 
     public function execute(): void {
-        global $DB, $CFG;
+        global $CFG;
+
+        require_once($CFG->dirroot . '/local/coursegenerator/classes/manager.php');
 
         $days = get_config('local_coursegenerator', 'cleanupdays');
-        if ($days === false || $days === null || $days === '') {
-            $days = 14;
-        } else {
-            $days = (int)$days;
-        }
+        $days = ($days === false || $days === null || $days === '') ? 14 : (int)$days;
 
         if ($days <= 0) {
             mtrace('local_coursegenerator cleanup skipped (cleanupdays <= 0).');
@@ -48,39 +46,8 @@ class cleanup_task extends \core\task\scheduled_task {
         }
 
         $cutoff = time() - ($days * DAYSECS);
+        $res = \local_coursegenerator_manager::purge_storage_and_jobs(true, false, true, $cutoff);
 
-        $deletedjobs = $DB->count_records_select(
-            'local_coursegenerator_jobs',
-            "status IN ('completed', 'failed') AND timemodified < ?",
-            [$cutoff]
-        );
-        if ($deletedjobs > 0) {
-            $DB->delete_records_select(
-                'local_coursegenerator_jobs',
-                "status IN ('completed', 'failed') AND timemodified < ?",
-                [$cutoff]
-            );
-        }
-
-        $cachedir = rtrim($CFG->dataroot, '/') . '/local_coursegenerator/cache';
-        $deletedcache = 0;
-        if (is_dir($cachedir)) {
-            $files = @scandir($cachedir);
-            if ($files !== false) {
-                foreach ($files as $f) {
-                    if ($f === '.' || $f === '..') {
-                        continue;
-                    }
-                    $full = $cachedir . '/' . $f;
-                    if (is_file($full) && (@filemtime($full) ?: 0) < $cutoff) {
-                        if (@unlink($full)) {
-                            $deletedcache++;
-                        }
-                    }
-                }
-            }
-        }
-
-        mtrace("local_coursegenerator cleanup: removed {$deletedjobs} jobs and {$deletedcache} stale cache files older than {$days} days.");
+        mtrace("local_coursegenerator cleanup: removed {$res['jobs']} jobs and {$res['cache_files']} stale cache files older than {$days} days.");
     }
 }

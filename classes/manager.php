@@ -280,13 +280,19 @@ class local_coursegenerator_manager {
 
     /**
      * Immediately purge scan cache files, saved user drafts, and/or finished job logs.
+     * When $cutoff > 0, only items older than that Unix timestamp are removed.
      */
-    public static function purge_storage_and_jobs(bool $purgecache = true, bool $purgedrafts = false, bool $purgejobs = false): array {
+    public static function purge_storage_and_jobs(
+        bool $purgecache = true,
+        bool $purgedrafts = false,
+        bool $purgejobs = false,
+        int $cutoff = 0
+    ): array {
         global $DB;
 
         $counts = ['cache_files' => 0, 'draft_files' => 0, 'jobs' => 0];
 
-        $purgefiles = function(string $dir): int {
+        $purgefiles = function(string $dir) use ($cutoff): int {
             $removed = 0;
             if (!is_dir($dir)) {
                 return 0;
@@ -300,7 +306,7 @@ class local_coursegenerator_manager {
                     continue;
                 }
                 $full = $dir . '/' . $entry;
-                if (is_file($full) && @unlink($full)) {
+                if (is_file($full) && ($cutoff <= 0 || (@filemtime($full) ?: 0) < $cutoff) && @unlink($full)) {
                     $removed++;
                 }
             }
@@ -314,9 +320,15 @@ class local_coursegenerator_manager {
             $counts['draft_files'] = $purgefiles(self::get_storage_dir('drafts'));
         }
         if ($purgejobs) {
-            $counts['jobs'] = (int)$DB->count_records_select('local_coursegenerator_jobs', "status IN ('completed', 'failed')");
+            $select = "status IN ('completed', 'failed')";
+            $params = [];
+            if ($cutoff > 0) {
+                $select .= ' AND timemodified < ?';
+                $params[] = $cutoff;
+            }
+            $counts['jobs'] = (int)$DB->count_records_select('local_coursegenerator_jobs', $select, $params);
             if ($counts['jobs'] > 0) {
-                $DB->delete_records_select('local_coursegenerator_jobs', "status IN ('completed', 'failed')");
+                $DB->delete_records_select('local_coursegenerator_jobs', $select, $params);
             }
         }
 
@@ -1651,10 +1663,23 @@ class local_coursegenerator_manager {
             $mods = array_values($s['modules']);
             usort($mods, fn($a, $b) => strnatcasecmp($a['title'], $b['title']));
             foreach ($mods as &$m) {
-                usort($m['activities'], function($a, $b) use ($typeprio) {
-                    $da = (string)($a['dir_relpath'] ?? '');
-                    $db = (string)($b['dir_relpath'] ?? '');
+                $modrelclean = rtrim(str_replace('\\', '/', (string)($m['relpath'] ?? '')), '/');
+                usort($m['activities'], function($a, $b) use ($typeprio, $modrelclean) {
+                    $da = rtrim(str_replace('\\', '/', (string)($a['dir_relpath'] ?? '')), '/');
+                    $db = rtrim(str_replace('\\', '/', (string)($b['dir_relpath'] ?? '')), '/');
+                    // Keep module-root files (e.g. "Esercizi fine modulo.pdf") after part subfolders.
+                    $aroot = ($da === '' || $da === $modrelclean);
+                    $broot = ($db === '' || $db === $modrelclean);
+                    if ($aroot !== $broot) {
+                        return $aroot ? 1 : -1;
+                    }
                     if ($da !== $db) {
+                        if ($da !== '' && $db !== '' && strpos($db, $da . '/') === 0) {
+                            return 1;
+                        }
+                        if ($da !== '' && $db !== '' && strpos($da, $db . '/') === 0) {
+                            return -1;
+                        }
                         return strnatcasecmp($da, $db);
                     }
                     $pa = $typeprio[$a['type'] ?? ''] ?? 5;
@@ -2014,6 +2039,23 @@ class local_coursegenerator_manager {
             return ['ok' => false, 'error' => 'Corso non trovato.'];
         }
 
+        $active = $DB->get_records_select(
+            'local_coursegenerator_jobs',
+            "courseid = ? AND actionmode = 'delete' AND status IN ('pending', 'running')",
+            [$courseid],
+            'id DESC',
+            'id',
+            0,
+            1
+        );
+        if (!empty($active)) {
+            $ajob = reset($active);
+            return [
+                'ok' => false,
+                'error' => "È già presente una rimozione in corso su questo corso (Job #{$ajob->id}). Attendi il completamento e ricarica il corso prima di procedere.",
+            ];
+        }
+
         $clean = [];
         $seen = [];
         $totalitems = 0;
@@ -2234,7 +2276,6 @@ class local_coursegenerator_manager {
         return [
             'ok' => true,
             'deleted_count' => $deletedcount,
-            'structure' => self::get_course_structure($courseid),
         ];
     }
 
@@ -2539,8 +2580,7 @@ class local_coursegenerator_manager {
                         $r = ltrim(str_replace('\\', '/', (string)($act['relpath'] ?? '')), '/');
                         $h = (string)($act['hash'] ?? '');
                         $exists = ($r !== '' && isset($refsmap[$r]));
-                        if (!$exists && $h !== '') {
-                            // For embedded activities (e.g. H5P) match within the same module/section; otherwise check course hashes only when relpath is empty.
+                        if (!$exists && $h !== '' && (($act['storage'] ?? '') === 'embedded' || $r === '')) {
                             if ($matchedsub !== null || $matchedsec !== null) {
                                 $exists = isset($scopedhashes[$h]);
                             } else if ($r === '') {
