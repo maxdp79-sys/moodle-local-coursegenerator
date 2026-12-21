@@ -19,8 +19,13 @@
 .cg-badge-image, .cg-badge-archive, .cg-badge-text, .cg-badge-other, .cg-badge-subtitle { background: #ede7f6; color: #4527a0; }
 .cg-progress-wrap { height: 10px; background: #e9ecef; border-radius: 5px; overflow: hidden; margin-top: 4px; }
 .cg-progress-bar { height: 100%; background: #0d6efd; transition: width 0.3s ease; }
-.cg-drag-handle { cursor: grab; color: #6c757d; user-select: none; font-weight: bold; padding: 0 4px; }
+.cg-drag-handle { cursor: grab; color: #6c757d; user-select: none; font-weight: bold; padding: 0 5px; font-size: 14px; line-height: 1; }
 .cg-drag-handle:active { cursor: grabbing; }
+.cg-drag-handle:hover { color: #0d6efd; }
+.cg-dragging { opacity: 0.45; }
+.cg-drag-over { border-color: #0d6efd !important; box-shadow: 0 0 0 2px rgba(13, 110, 253, 0.25); }
+.cg-drop-before { border-top: 3px solid #0d6efd !important; }
+.cg-drop-after { border-bottom: 3px solid #0d6efd !important; }
 .cg-ext-files-list { max-height: 220px; overflow-y: auto; border: 1px solid #dee2e6; border-radius: 4px; padding: 6px 8px; background: #fff; margin-top: 4px; }
 .cg-ext-file-item { display: flex; align-items: center; gap: 6px; padding: 2px 0; font-size: 12px; border-bottom: 1px solid #f1f3f5; }
 .cg-ext-file-item:last-child { border-bottom: none; }

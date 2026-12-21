@@ -63,7 +63,13 @@ class generate_course_task extends \core\task\adhoc_task {
         }
 
         $actionmode = (string)($data->actionmode ?? $job->actionmode ?? 'create');
-        $startmsg = ($actionmode === 'update') ? 'Avvio aggiornamento corso esistente...' : 'Avvio creazione corso...';
+        if ($actionmode === 'delete') {
+            $startmsg = 'Avvio eliminazione in background...';
+        } else if ($actionmode === 'update') {
+            $startmsg = 'Avvio aggiornamento corso esistente...';
+        } else {
+            $startmsg = 'Avvio creazione corso...';
+        }
 
         $DB->update_record('local_coursegenerator_jobs', (object)[
             'id' => $jobid,
@@ -72,15 +78,18 @@ class generate_course_task extends \core\task\adhoc_task {
             'timemodified' => time(),
         ]);
 
-        $subjectsplan = json_decode((string)$data->planjson, true);
-        if (!is_array($subjectsplan)) {
-            $DB->update_record('local_coursegenerator_jobs', (object)[
-                'id' => $jobid,
-                'status' => 'failed',
-                'error_message' => 'Dati del piano corso non validi.',
-                'timemodified' => time(),
-            ]);
-            return;
+        $subjectsplan = [];
+        if ($actionmode !== 'delete') {
+            $subjectsplan = json_decode((string)$data->planjson, true);
+            if (!is_array($subjectsplan)) {
+                $DB->update_record('local_coursegenerator_jobs', (object)[
+                    'id' => $jobid,
+                    'status' => 'failed',
+                    'error_message' => 'Dati del piano corso non validi.',
+                    'timemodified' => time(),
+                ]);
+                return;
+            }
         }
 
         $lastupdate = 0;
@@ -96,6 +105,51 @@ class generate_course_task extends \core\task\adhoc_task {
                 $lastupdate = $now;
             }
         };
+
+        if ($actionmode === 'delete') {
+            $targetcourseid = (int)($data->targetcourseid ?? $job->courseid ?? 0);
+            $targetname = (string)($data->targetname ?? '');
+            $targets = !empty($data->targetsjson) ? json_decode((string)$data->targetsjson, true) : null;
+            if (is_array($targets) && !empty($targets)) {
+                $delres = \local_coursegenerator_manager::delete_course_targets_batch(
+                    $targetcourseid,
+                    $targets,
+                    $progresscb
+                );
+            } else {
+                $targettype = (string)($data->targettype ?? '');
+                $targetid = (int)($data->targetid ?? 0);
+                $delres = \local_coursegenerator_manager::delete_course_target(
+                    $targetcourseid,
+                    $targettype,
+                    $targetid,
+                    $progresscb
+                );
+            }
+            if (!empty($delres['ok'])) {
+                $deletedcount = (int)($delres['deleted_count'] ?? 1);
+                $label = $targetname !== '' ? " \"{$targetname}\"" : '';
+                $DB->update_record('local_coursegenerator_jobs', (object)[
+                    'id' => $jobid,
+                    'courseid' => $targetcourseid,
+                    'status' => 'completed',
+                    'total_items' => max(1, (int)$job->total_items),
+                    'processed_items' => max(1, $deletedcount),
+                    'progress_message' => \core_text::substr("Eliminazione completata:{$label} ({$deletedcount} elementi rimossi).", 0, 250),
+                    'timemodified' => time(),
+                ]);
+            } else {
+                $DB->update_record('local_coursegenerator_jobs', (object)[
+                    'id' => $jobid,
+                    'courseid' => $targetcourseid > 0 ? $targetcourseid : null,
+                    'status' => 'failed',
+                    'progress_message' => 'Eliminazione fallita',
+                    'error_message' => (string)($delres['error'] ?? 'Errore sconosciuto'),
+                    'timemodified' => time(),
+                ]);
+            }
+            return;
+        }
 
         if ($actionmode === 'update') {
             $targetcourseid = (int)($data->targetcourseid ?? $job->courseid ?? 0);

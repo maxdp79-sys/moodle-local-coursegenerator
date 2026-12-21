@@ -137,6 +137,7 @@ echo '<div class="alert alert-light border d-flex justify-content-between align-
 echo '<div><strong>Repository:</strong> <code>' . s($repopath) . '</code> ' . $repostatus . '</div>';
 echo '<div class="d-flex gap-2">';
 echo '<button type="button" class="btn btn-sm btn-outline-info mr-2" id="cg-save-draft-btn">Salva stato parziale</button>';
+echo '<button type="button" class="btn btn-sm btn-outline-warning mr-2" id="cg-purge-cache-btn" title="Elimina subito tutti i file di cache di scansione in MoodleData">Pulisci cache</button>';
 echo '<a href="' . $settingsurl->out() . '" class="btn btn-sm btn-outline-secondary">Impostazioni</a>';
 echo '</div>';
 echo '</div>';
@@ -240,7 +241,8 @@ if ($saveddraft !== null):
                         <div>
                             <strong class="text-dark">Contenuto attuale del corso:</strong>
                             <span id="cg-existing-course-title" class="text-primary font-weight-bold"></span>
-                            <a href="#" id="cg-existing-course-link" target="_blank" class="btn btn-sm btn-outline-secondary ml-2">Apri corso ↗</a>
+                            <button type="button" class="btn btn-sm btn-outline-primary ml-2" id="cg-existing-refresh-btn" title="Ricarica la struttura aggiornata del corso da Moodle">↻ Aggiorna corso</button>
+                            <a href="#" id="cg-existing-course-link" target="_blank" class="btn btn-sm btn-outline-secondary ml-1">Apri corso ↗</a>
                         </div>
                         <div class="d-flex align-items-center gap-1 flex-wrap">
                             <input type="text" id="cg-existing-filter" class="form-control form-control-sm mr-1" style="width:210px;" placeholder="Cerca sezione/modulo/attività...">
@@ -248,8 +250,17 @@ if ($saveddraft !== null):
                             <button type="button" class="btn btn-sm btn-outline-secondary" id="cg-existing-collapse-all">Comprimi tutto</button>
                         </div>
                     </div>
+                    <div id="cg-existing-status-banner" class="alert alert-warning py-1 px-2 mb-2" style="display:none; font-size:13px;"></div>
+                    <div id="cg-bulk-delete-bar" class="alert alert-danger py-1 px-2 mb-2 d-flex justify-content-between align-items-center flex-wrap" style="display:none !important; font-size:13px;">
+                        <span id="cg-bulk-delete-text"></span>
+                        <div class="d-flex align-items-center" style="gap: 6px;">
+                            <button type="button" class="btn btn-sm btn-danger font-weight-bold" id="cg-bulk-delete-run">🗑 Elimina selezionati in background</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="cg-bulk-delete-clear">Deseleziona</button>
+                        </div>
+                    </div>
+                    <div id="cg-diff-summary-banner" class="alert alert-info py-1 px-2 mb-2" style="display:none; font-size:13px;"></div>
                     <div id="cg-active-target-banner" class="alert alert-secondary py-1 px-2 mb-2 d-flex justify-content-between align-items-center flex-wrap" style="font-size:13px;">
-                        <span id="cg-active-target-text">Destinazione predefinita: <strong>+ Nuova sezione in fondo</strong> (clicca su una sezione, modulo o attività qui sotto per fissarla come destinazione attiva)</span>
+                        <span id="cg-active-target-text">Destinazione predefinita: <strong>+ Nuova sezione in fondo</strong> (clicca su una sezione, modulo o attività qui sotto per fissarla come destinazione attiva — trascina con <strong>⋮⋮</strong> per riordinare nel corso)</span>
                         <button type="button" class="btn btn-sm btn-outline-secondary py-0" id="cg-clear-active-target" style="display:none;">Ripristina (+ Nuova sezione)</button>
                     </div>
                     <div id="cg-existing-course-tree" class="bg-white border rounded p-2" style="max-height: 340px; overflow-y: auto;"></div>
@@ -424,6 +435,9 @@ if ($saveddraft !== null):
     const existingCourseBox = document.getElementById('cg-existing-course-box');
     const existingCourseTitle = document.getElementById('cg-existing-course-title');
     const existingCourseLink = document.getElementById('cg-existing-course-link');
+    const existingRefreshBtn = document.getElementById('cg-existing-refresh-btn');
+    const existingStatusBanner = document.getElementById('cg-existing-status-banner');
+    const diffSummaryBanner = document.getElementById('cg-diff-summary-banner');
     const existingCourseTree = document.getElementById('cg-existing-course-tree');
     const existingFilterInput = document.getElementById('cg-existing-filter');
     const existingExpandAllBtn = document.getElementById('cg-existing-expand-all');
@@ -441,12 +455,257 @@ if ($saveddraft !== null):
     const treeActionLabel = document.getElementById('cg-tree-action-label');
 
     const saveDraftBtn = document.getElementById('cg-save-draft-btn');
+    const purgeCacheBtn = document.getElementById('cg-purge-cache-btn');
     const restoreDraftBtn = document.getElementById('cg-restore-draft-btn');
     const discardDraftBtn = document.getElementById('cg-discard-draft-btn');
     const draftBanner = document.getElementById('cg-draft-banner');
+    const bulkDeleteBar = document.getElementById('cg-bulk-delete-bar');
+    const bulkDeleteText = document.getElementById('cg-bulk-delete-text');
+    const bulkDeleteRunBtn = document.getElementById('cg-bulk-delete-run');
+    const bulkDeleteClearBtn = document.getElementById('cg-bulk-delete-clear');
 
     let pollTimer = null;
     let dragState = null;
+    let existingDragState = null;
+    let activeDeleteJobId = 0;
+    let activeDeleteCourseId = 0;
+    let existingCourseBusy = false;
+    let selectedDeleteTargets = [];
+
+    function attachHandleDrag(cardEl, handleEl, onDragStart, onDragEnd) {
+        if (!cardEl || !handleEl) return;
+        cardEl.draggable = false;
+        const enableDrag = function() { cardEl.draggable = true; };
+        const disableDrag = function() { cardEl.draggable = false; };
+        handleEl.addEventListener('pointerdown', enableDrag);
+        handleEl.addEventListener('mousedown', enableDrag);
+        handleEl.addEventListener('pointerup', disableDrag);
+        cardEl.addEventListener('dragstart', function(e) {
+            if (!cardEl.draggable) {
+                e.preventDefault();
+                return;
+            }
+            cardEl.classList.add('cg-dragging');
+            onDragStart(e);
+        });
+        cardEl.addEventListener('dragend', function(e) {
+            cardEl.classList.remove('cg-dragging');
+            cardEl.classList.remove('cg-drag-over', 'cg-drop-before', 'cg-drop-after');
+            cardEl.draggable = false;
+            if (onDragEnd) onDragEnd(e);
+        });
+    }
+
+    function clearDropHighlights(root) {
+        if (!root) return;
+        root.querySelectorAll('.cg-drag-over, .cg-drop-before, .cg-drop-after').forEach(function(el) {
+            el.classList.remove('cg-drag-over', 'cg-drop-before', 'cg-drop-after');
+        });
+    }
+
+    function updateExistingCourseLockBanner() {
+        if (!existingStatusBanner) return;
+        const curCid = targetCourseStructure && targetCourseStructure.course ? targetCourseStructure.course.id : 0;
+        const locked = !!(activeDeleteJobId > 0 && activeDeleteCourseId === curCid);
+        if (locked) {
+            existingStatusBanner.style.display = '';
+            existingStatusBanner.className = 'alert alert-warning py-1 px-2 mb-2';
+            existingStatusBanner.innerHTML = '<strong>⏳ Eliminazione in background in corso (Job #' + activeDeleteJobId + ').</strong> Per evitare conflitti, le altre operazioni su questo corso sono bloccate finché non termina. Al completamento la struttura verrà aggiornata automaticamente.';
+        } else if (existingCourseBusy) {
+            existingStatusBanner.style.display = '';
+            existingStatusBanner.className = 'alert alert-info py-1 px-2 mb-2';
+            existingStatusBanner.textContent = 'Aggiornamento ordine / struttura del corso in corso...';
+        } else {
+            existingStatusBanner.style.display = 'none';
+            existingStatusBanner.textContent = '';
+        }
+        if (quickDiffBtn) {
+            quickDiffBtn.disabled = (curCid <= 0 || locked || existingCourseBusy);
+        }
+    }
+
+    async function refreshExistingCourseStructure(cid) {
+        cid = parseInt(cid, 10) || 0;
+        if (cid <= 0) return;
+        selectedDeleteTargets = [];
+        updateBulkDeleteBar();
+        targetCourseInfo.textContent = 'Caricamento struttura e contenuti del corso...';
+        const resp = await fetchJson({ action: 'coursestructure', courseid: cid });
+        if ((parseInt(targetCourseSelect ? targetCourseSelect.value : 0, 10) || 0) !== cid) {
+            return;
+        }
+        if (resp.ok && resp.data) {
+            targetCourseStructure = resp.data;
+            updateTargetBackupBtn(resp.data.course.id, resp.data.course.backupurl);
+            targetCourseInfo.textContent = 'Caricate ' + resp.data.sections.length + ' sezioni dal corso "' + resp.data.course.fullname + '".';
+        } else {
+            targetCourseInfo.textContent = resp.error || 'Impossibile caricare la struttura del corso.';
+        }
+        updateExistingCourseLockBanner();
+        renderExistingCourseTree();
+        renderSelectedPlan();
+    }
+
+    async function performExistingCourseMove(itemtype, itemid, targettype, targetid, position) {
+        if (!targetCourseStructure || !targetCourseStructure.course) return;
+        const cid = targetCourseStructure.course.id;
+        if (activeDeleteJobId > 0 && activeDeleteCourseId === cid) return;
+        existingCourseBusy = true;
+        updateExistingCourseLockBanner();
+        try {
+            const resp = await fetchJson({
+                action: 'movecourseitem',
+                courseid: cid,
+                itemtype: itemtype,
+                itemid: itemid,
+                targettype: targettype,
+                targetid: targetid,
+                position: position || 'before'
+            });
+            if (resp.ok && resp.structure) {
+                targetCourseStructure = resp.structure;
+            } else {
+                alert((resp && resp.error) ? resp.error : 'Impossibile spostare l\'elemento nel corso.');
+            }
+        } catch (err) {
+            alert('Errore di rete durante lo spostamento nel corso.');
+        }
+        existingCourseBusy = false;
+        updateExistingCourseLockBanner();
+        renderExistingCourseTree();
+        renderSelectedPlan();
+    }
+
+    function updateBulkDeleteBar() {
+        if (!bulkDeleteBar || !bulkDeleteText) return;
+        const curCid = targetCourseStructure && targetCourseStructure.course ? targetCourseStructure.course.id : 0;
+        const locked = !!(activeDeleteJobId > 0 && activeDeleteCourseId === curCid) || existingCourseBusy;
+        if (selectedDeleteTargets.length === 0 || curCid <= 0) {
+            bulkDeleteBar.style.setProperty('display', 'none', 'important');
+            bulkDeleteText.textContent = '';
+            return;
+        }
+        bulkDeleteBar.style.setProperty('display', 'flex', 'important');
+        bulkDeleteText.innerHTML = '<strong>' + selectedDeleteTargets.length + '</strong> elementi selezionati per eliminazione batch: <small>' +
+            escHtml(selectedDeleteTargets.slice(0, 4).map(t => t.name).join(', ')) + (selectedDeleteTargets.length > 4 ? '…' : '') + '</small>';
+        if (bulkDeleteRunBtn) bulkDeleteRunBtn.disabled = locked;
+    }
+
+    function toggleDeleteTarget(type, id, name, checked) {
+        const key = type + ':' + id;
+        selectedDeleteTargets = selectedDeleteTargets.filter(t => (t.type + ':' + t.id) !== key);
+        if (checked) {
+            selectedDeleteTargets.push({ type: type, id: id, name: name });
+        }
+        updateBulkDeleteBar();
+    }
+
+    if (bulkDeleteClearBtn) {
+        bulkDeleteClearBtn.addEventListener('click', function() {
+            selectedDeleteTargets = [];
+            updateBulkDeleteBar();
+            renderExistingCourseTree();
+        });
+    }
+
+    if (bulkDeleteRunBtn) {
+        bulkDeleteRunBtn.addEventListener('click', async function() {
+            if (!targetCourseStructure || !targetCourseStructure.course || selectedDeleteTargets.length === 0) return;
+            const cid = targetCourseStructure.course.id;
+            if (activeDeleteJobId > 0 && activeDeleteCourseId === cid) {
+                alert('È già in corso un\'eliminazione su questo corso (Job #' + activeDeleteJobId + '). Attendi il completamento.');
+                return;
+            }
+            const preview = selectedDeleteTargets.slice(0, 6).map(t => '• ' + t.name).join('\n') + (selectedDeleteTargets.length > 6 ? '\n…' : '');
+            if (!confirm('ATTENZIONE: vuoi eliminare definitivamente in background ' + selectedDeleteTargets.length + ' elementi dal corso?\n\n' + preview + '\n\nLe altre modifiche resteranno bloccate fino al completamento.')) {
+                return;
+            }
+            try {
+                const resp = await fetchJson({
+                    action: 'deletecoursetarget',
+                    courseid: cid,
+                    targets_json: JSON.stringify(selectedDeleteTargets)
+                });
+                if (resp.ok && resp.queued && resp.jobid) {
+                    activeDeleteJobId = resp.jobid;
+                    activeDeleteCourseId = cid;
+                    selectedDeleteTargets = [];
+                    activeUpdateTarget = null;
+                    updateActiveTargetBanner();
+                    updateBulkDeleteBar();
+                    setJobsExpanded(true);
+                    updateExistingCourseLockBanner();
+                    renderExistingCourseTree();
+                    await loadJobs();
+                } else {
+                    alert((resp && resp.error) ? resp.error : 'Impossibile avviare l\'eliminazione batch.');
+                }
+            } catch (err) {
+                alert('Errore di rete durante l\'accodamento dell\'eliminazione batch.');
+            }
+        });
+    }
+
+    if (purgeCacheBtn) {
+        purgeCacheBtn.addEventListener('click', async function() {
+            if (!confirm('Svuotare subito tutti i file di cache di scansione salvati in MoodleData?')) {
+                return;
+            }
+            purgeCacheBtn.disabled = true;
+            const orig = purgeCacheBtn.textContent;
+            purgeCacheBtn.textContent = 'Pulizia…';
+            try {
+                const resp = await fetchJson({ action: 'purgecache' });
+                if (resp.ok) {
+                    const n = (resp.purged && resp.purged.cache_files) ? resp.purged.cache_files : 0;
+                    alert('Cache svuotata (' + n + ' file rimossi).');
+                } else {
+                    alert(resp.error || 'Errore durante la pulizia della cache.');
+                }
+            } catch (err) {
+                alert('Errore di rete durante la pulizia della cache.');
+            }
+            purgeCacheBtn.textContent = orig;
+            purgeCacheBtn.disabled = false;
+        });
+    }
+
+    async function queueDeleteExistingTarget(targettype, targetid, targetname, confirmMsg) {
+        if (!targetCourseStructure || !targetCourseStructure.course) return;
+        const cid = targetCourseStructure.course.id;
+        if (activeDeleteJobId > 0 && activeDeleteCourseId === cid) {
+            alert('È già in corso un\'eliminazione su questo corso (Job #' + activeDeleteJobId + '). Attendi il completamento.');
+            return;
+        }
+        if (!confirm(confirmMsg)) {
+            return;
+        }
+        try {
+            const resp = await fetchJson({
+                action: 'deletecoursetarget',
+                courseid: cid,
+                targettype: targettype,
+                targetid: targetid,
+                targetname: targetname
+            });
+            if (resp.ok && resp.queued && resp.jobid) {
+                activeDeleteJobId = resp.jobid;
+                activeDeleteCourseId = cid;
+                if (activeUpdateTarget) {
+                    activeUpdateTarget = null;
+                    updateActiveTargetBanner();
+                }
+                setJobsExpanded(true);
+                updateExistingCourseLockBanner();
+                renderExistingCourseTree();
+                await loadJobs();
+            } else {
+                alert((resp && resp.error) ? resp.error : 'Impossibile avviare l\'eliminazione.');
+            }
+        } catch (err) {
+            alert('Errore di rete durante l\'accodamento dell\'eliminazione.');
+        }
+    }
 
     function syncTreeSelectionButtons() {
         if (!treeEl) return;
@@ -554,16 +813,32 @@ if ($saveddraft !== null):
                     paths_json: JSON.stringify(explicitPaths)
                 });
                 if (!resp.ok) {
-                    alert(resp.error || 'Impossibile confrontare il corso con il repository.');
+                    if (diffSummaryBanner) {
+                        diffSummaryBanner.style.display = '';
+                        diffSummaryBanner.className = 'alert alert-danger py-1 px-2 mb-2';
+                        diffSummaryBanner.textContent = resp.error || 'Impossibile confrontare il corso con il repository.';
+                    } else {
+                        alert(resp.error || 'Impossibile confrontare il corso con il repository.');
+                    }
                 } else if (!resp.subjects || resp.subjects.length === 0) {
-                    alert('Nessun contenuto nuovo o mancante rilevato! Scansionate: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' risorse già presenti).');
+                    if (diffSummaryBanner) {
+                        diffSummaryBanner.style.display = '';
+                        diffSummaryBanner.className = 'alert alert-success py-1 px-2 mb-2';
+                        diffSummaryBanner.textContent = '✓ Corso già allineato! Cartelle verificate: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' risorse già presenti).';
+                    }
                 } else {
                     selectedPlan = [];
                     addInspectedStandardFolder({
                         relpath: (resp.scanned_paths || [])[0] || '',
                         subjects: resp.subjects
                     });
-                    alert('Rilevati ' + (resp.new_activities_count || 0) + ' nuovi elementi da aggiungere (' + (resp.skipped_existing_count || 0) + ' già presenti saltati). Controlla gli elementi qui sotto e avvia l\'aggiornamento.');
+                    const extraCnt = resp.new_extra_files_count || 0;
+                    const newCnt = resp.new_activities_count || 0;
+                    if (diffSummaryBanner) {
+                        diffSummaryBanner.style.display = '';
+                        diffSummaryBanner.className = 'alert alert-info py-1 px-2 mb-2';
+                        diffSummaryBanner.textContent = '⚡ Trovati ' + newCnt + ' nuovi elementi standard' + (extraCnt > 0 ? (' e ' + extraCnt + ' file extra da verificare') : '') + ' in: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' già presenti saltati).';
+                    }
                 }
             } catch (err) {
                 alert('Errore di rete durante l\'aggiornamento rapido.');
@@ -709,6 +984,8 @@ if ($saveddraft !== null):
             existingCourseLink.href = targetCourseStructure.course.courseurl;
         }
 
+        const curCid = targetCourseStructure.course.id;
+        const isCourseLocked = !!(activeDeleteJobId > 0 && activeDeleteCourseId === curCid) || existingCourseBusy;
         const q = existingFilterInput ? existingFilterInput.value.trim().toLowerCase() : '';
         existingCourseTree.innerHTML = '';
 
@@ -745,6 +1022,55 @@ if ($saveddraft !== null):
             left.className = 'd-flex align-items-center';
             left.style.gap = '6px';
 
+            if (sec.sectionnum > 0 && !isCourseLocked) {
+                const secHandle = document.createElement('span');
+                secHandle.className = 'cg-drag-handle' + (isSecActive ? ' text-white' : '');
+                secHandle.textContent = '⋮⋮';
+                secHandle.title = 'Trascina per riordinare questa sezione nel corso';
+                attachHandleDrag(secCard, secHandle, function(e) {
+                    existingDragState = { type: 'section', id: sec.sectionid };
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', 'sec:' + sec.sectionid);
+                }, function() {
+                    existingDragState = null;
+                    clearDropHighlights(existingCourseTree);
+                });
+                left.appendChild(secHandle);
+
+                secCard.addEventListener('dragover', function(e) {
+                    if (!existingDragState) return;
+                    if (existingDragState.type === 'section' && existingDragState.id !== sec.sectionid) {
+                        e.preventDefault();
+                        const rect = secCard.getBoundingClientRect();
+                        secCard.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
+                        secCard.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
+                    } else if ((existingDragState.type === 'subsection' || existingDragState.type === 'activity') && e.target.closest('.bg-light, .bg-success')) {
+                        e.preventDefault();
+                        secHead.classList.add('cg-drag-over');
+                    }
+                });
+                secCard.addEventListener('dragleave', function(e) {
+                    if (!secCard.contains(e.relatedTarget)) {
+                        secCard.classList.remove('cg-drop-before', 'cg-drop-after');
+                        secHead.classList.remove('cg-drag-over');
+                    }
+                });
+                secCard.addEventListener('drop', function(e) {
+                    if (!existingDragState) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const isBefore = secCard.classList.contains('cg-drop-before');
+                    clearDropHighlights(existingCourseTree);
+                    const ds = existingDragState;
+                    existingDragState = null;
+                    if (ds.type === 'section' && ds.id !== sec.sectionid) {
+                        performExistingCourseMove('section', ds.id, 'section', sec.sectionid, isBefore ? 'before' : 'after');
+                    } else if (ds.type === 'subsection' || ds.type === 'activity') {
+                        performExistingCourseMove(ds.type, ds.id, 'section', sec.sectionid, 'end');
+                    }
+                });
+            }
+
             const expBtn = document.createElement('button');
             expBtn.type = 'button';
             expBtn.className = 'btn btn-sm btn-outline-secondary';
@@ -754,6 +1080,18 @@ if ($saveddraft !== null):
                 sec._expanded = !sec._expanded;
                 renderExistingCourseTree();
             };
+
+            if (sec.sectionnum > 0) {
+                const secDelChk = document.createElement('input');
+                secDelChk.type = 'checkbox';
+                secDelChk.disabled = isCourseLocked;
+                secDelChk.title = 'Seleziona sezione per eliminazione multipla';
+                secDelChk.checked = selectedDeleteTargets.some(t => t.type === 'section' && t.id === sec.sectionid);
+                secDelChk.onchange = function() {
+                    toggleDeleteTarget('section', sec.sectionid, sec.name, this.checked);
+                };
+                left.appendChild(secDelChk);
+            }
 
             const titleSpan = document.createElement('span');
             titleSpan.className = 'font-weight-bold';
@@ -798,34 +1136,15 @@ if ($saveddraft !== null):
                 delSecBtn.type = 'button';
                 delSecBtn.className = isSecActive ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-outline-danger';
                 delSecBtn.textContent = '🗑 Elimina';
-                delSecBtn.title = 'Elimina definitivamente questa materia/sezione dal corso';
-                delSecBtn.onclick = async function() {
-                    if (!confirm('ATTENZIONE: vuoi eliminare definitivamente la sezione "' + sec.name + '" e tutti i suoi moduli/attività (' + (sec.total_activities || 0) + ') dal corso? Questa azione non può essere annullata.')) {
-                        return;
-                    }
-                    delSecBtn.disabled = true;
-                    delSecBtn.textContent = 'Eliminazione…';
-                    try {
-                        const resp = await fetchJson({
-                            action: 'deletecoursetarget',
-                            courseid: targetCourseStructure.course.id,
-                            targettype: 'section',
-                            targetid: sec.sectionid
-                        });
-                        if (resp.ok && resp.structure) {
-                            targetCourseStructure = resp.structure;
-                            if (activeUpdateTarget && activeUpdateTarget.secnum === sec.sectionnum) {
-                                activeUpdateTarget = null;
-                                updateActiveTargetBanner();
-                            }
-                            renderExistingCourseTree();
-                            renderSelectedPlan();
-                        } else {
-                            alert(resp.error || 'Impossibile eliminare la sezione.');
-                        }
-                    } catch (err) {
-                        alert('Errore di rete durante l\'eliminazione.');
-                    }
+                delSecBtn.disabled = isCourseLocked;
+                delSecBtn.title = 'Avvia l\'eliminazione in background di questa materia/sezione dal corso';
+                delSecBtn.onclick = function() {
+                    queueDeleteExistingTarget(
+                        'section',
+                        sec.sectionid,
+                        sec.name,
+                        'ATTENZIONE: vuoi eliminare definitivamente in background la sezione "' + sec.name + '" e tutti i suoi moduli/attività (' + (sec.total_activities || 0) + ') dal corso?\n\nLe altre modifiche resteranno bloccate fino al completamento.'
+                    );
                 };
                 secRight.appendChild(delSecBtn);
             }
@@ -846,8 +1165,49 @@ if ($saveddraft !== null):
                         const row = document.createElement('div');
                         row.className = 'small py-1 px-1 border-bottom d-flex align-items-center justify-content-between' + (isBeforeDirect ? ' bg-info text-white rounded' : '');
                         const leftA = document.createElement('span');
-                        leftA.innerHTML = '<span class="badge badge-secondary bg-secondary text-white mr-1">' + escHtml(a.modname) + '</span> ' +
+                        leftA.className = 'd-flex align-items-center';
+                        leftA.style.gap = '4px';
+                        if (!isCourseLocked) {
+                            const aHandle = document.createElement('span');
+                            aHandle.className = 'cg-drag-handle' + (isBeforeDirect ? ' text-white' : '');
+                            aHandle.textContent = '⋮⋮';
+                            aHandle.title = 'Trascina per spostare questa attività nel corso';
+                            attachHandleDrag(row, aHandle, function(e) {
+                                e.stopPropagation();
+                                existingDragState = { type: 'activity', id: a.cmid };
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', 'act:' + a.cmid);
+                            }, function() {
+                                existingDragState = null;
+                                clearDropHighlights(existingCourseTree);
+                            });
+                            leftA.appendChild(aHandle);
+                            row.addEventListener('dragover', function(e) {
+                                if (!existingDragState || existingDragState.type === 'section' || existingDragState.id === a.cmid) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const rect = row.getBoundingClientRect();
+                                row.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
+                                row.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
+                            });
+                            row.addEventListener('dragleave', function() {
+                                row.classList.remove('cg-drop-before', 'cg-drop-after');
+                            });
+                            row.addEventListener('drop', function(e) {
+                                if (!existingDragState || existingDragState.type === 'section' || existingDragState.id === a.cmid) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const isBefore = row.classList.contains('cg-drop-before');
+                                clearDropHighlights(existingCourseTree);
+                                const ds = existingDragState;
+                                existingDragState = null;
+                                performExistingCourseMove(ds.type, ds.id, 'activity', a.cmid, isBefore ? 'before' : 'after');
+                            });
+                        }
+                        const txtA = document.createElement('span');
+                        txtA.innerHTML = '<span class="badge badge-secondary bg-secondary text-white mr-1">' + escHtml(a.modname) + '</span> ' +
                             escHtml(a.name) + (a.visible === 0 ? ' <em class="text-muted">(nascosto)</em>' : '');
+                        leftA.appendChild(txtA);
                         const btnA = document.createElement('button');
                         btnA.type = 'button';
                         btnA.className = isBeforeDirect ? 'btn btn-sm btn-light text-info font-weight-bold py-0 px-1' : 'btn btn-sm btn-outline-info py-0 px-1';
@@ -885,6 +1245,57 @@ if ($saveddraft !== null):
                         sLeft.className = 'd-flex align-items-center';
                         sLeft.style.gap = '6px';
 
+                        if (!isCourseLocked) {
+                            const subHandle = document.createElement('span');
+                            subHandle.className = 'cg-drag-handle' + (isSubActive ? ' text-white' : '');
+                            subHandle.textContent = '⋮⋮';
+                            subHandle.title = 'Trascina per spostare questo modulo nel corso';
+                            attachHandleDrag(subBox, subHandle, function(e) {
+                                e.stopPropagation();
+                                existingDragState = { type: 'subsection', id: sub.cmid };
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', 'sub:' + sub.cmid);
+                            }, function() {
+                                existingDragState = null;
+                                clearDropHighlights(existingCourseTree);
+                            });
+                            sLeft.appendChild(subHandle);
+
+                            subBox.addEventListener('dragover', function(e) {
+                                if (!existingDragState || existingDragState.type === 'section') return;
+                                if (existingDragState.type === 'subsection' && existingDragState.id === sub.cmid) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (existingDragState.type === 'subsection') {
+                                    const rect = subBox.getBoundingClientRect();
+                                    subBox.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
+                                    subBox.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
+                                } else {
+                                    subHead.classList.add('cg-drag-over');
+                                }
+                            });
+                            subBox.addEventListener('dragleave', function(e) {
+                                if (!subBox.contains(e.relatedTarget)) {
+                                    subBox.classList.remove('cg-drop-before', 'cg-drop-after');
+                                    subHead.classList.remove('cg-drag-over');
+                                }
+                            });
+                            subBox.addEventListener('drop', function(e) {
+                                if (!existingDragState || existingDragState.type === 'section') return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const isBefore = subBox.classList.contains('cg-drop-before');
+                                clearDropHighlights(existingCourseTree);
+                                const ds = existingDragState;
+                                existingDragState = null;
+                                if (ds.type === 'subsection' && ds.id !== sub.cmid) {
+                                    performExistingCourseMove('subsection', ds.id, 'subsection', sub.cmid, isBefore ? 'before' : 'after');
+                                } else if (ds.type === 'activity') {
+                                    performExistingCourseMove('activity', ds.id, 'section', sub.sectionid, 'end');
+                                }
+                            });
+                        }
+
                         const sExpBtn = document.createElement('button');
                         sExpBtn.type = 'button';
                         sExpBtn.className = 'btn btn-sm btn-light border';
@@ -894,6 +1305,16 @@ if ($saveddraft !== null):
                             sub._expanded = !sub._expanded;
                             renderExistingCourseTree();
                         };
+
+                        const subDelChk = document.createElement('input');
+                        subDelChk.type = 'checkbox';
+                        subDelChk.disabled = isCourseLocked;
+                        subDelChk.title = 'Seleziona modulo per eliminazione multipla';
+                        subDelChk.checked = selectedDeleteTargets.some(t => t.type === 'subsection' && t.id === sub.cmid);
+                        subDelChk.onchange = function() {
+                            toggleDeleteTarget('subsection', sub.cmid, sub.name, this.checked);
+                        };
+                        sLeft.appendChild(subDelChk);
 
                         const sTitle = document.createElement('span');
                         sTitle.className = 'font-weight-bold small';
@@ -930,34 +1351,15 @@ if ($saveddraft !== null):
                         delSubBtn.type = 'button';
                         delSubBtn.className = isSubActive ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-outline-danger';
                         delSubBtn.textContent = '🗑';
-                        delSubBtn.title = 'Elimina definitivamente questo modulo dal corso';
-                        delSubBtn.onclick = async function() {
-                            if (!confirm('ATTENZIONE: vuoi eliminare definitivamente il modulo "' + sub.name + '" (' + (sub.activities ? sub.activities.length : 0) + ' attività) dal corso?')) {
-                                return;
-                            }
-                            delSubBtn.disabled = true;
-                            delSubBtn.textContent = '…';
-                            try {
-                                const resp = await fetchJson({
-                                    action: 'deletecoursetarget',
-                                    courseid: targetCourseStructure.course.id,
-                                    targettype: 'subsection',
-                                    targetid: sub.cmid
-                                });
-                                if (resp.ok && resp.structure) {
-                                    targetCourseStructure = resp.structure;
-                                    if (activeUpdateTarget && activeUpdateTarget.modsecnum === sub.sectionnum) {
-                                        activeUpdateTarget = null;
-                                        updateActiveTargetBanner();
-                                    }
-                                    renderExistingCourseTree();
-                                    renderSelectedPlan();
-                                } else {
-                                    alert(resp.error || 'Impossibile eliminare il modulo.');
-                                }
-                            } catch (err) {
-                                alert('Errore di rete durante l\'eliminazione.');
-                            }
+                        delSubBtn.disabled = isCourseLocked;
+                        delSubBtn.title = 'Avvia l\'eliminazione in background di questo modulo dal corso';
+                        delSubBtn.onclick = function() {
+                            queueDeleteExistingTarget(
+                                'subsection',
+                                sub.cmid,
+                                sub.name,
+                                'ATTENZIONE: vuoi eliminare definitivamente in background il modulo "' + sub.name + '" (' + (sub.activities ? sub.activities.length : 0) + ' attività) dal corso?\n\nLe altre modifiche resteranno bloccate fino al completamento.'
+                            );
                         };
                         subRight.appendChild(delSubBtn);
 
@@ -977,8 +1379,49 @@ if ($saveddraft !== null):
                                     const aRow = document.createElement('div');
                                     aRow.className = 'small py-1 px-1 border-bottom d-flex align-items-center justify-content-between' + (isBeforeSubAct ? ' bg-info text-white rounded' : '');
                                     const leftSubA = document.createElement('span');
-                                    leftSubA.innerHTML = '<span class="badge badge-info bg-info text-white mr-1">' + escHtml(a.modname) + '</span> ' +
+                                    leftSubA.className = 'd-flex align-items-center';
+                                    leftSubA.style.gap = '4px';
+                                    if (!isCourseLocked) {
+                                        const saHandle = document.createElement('span');
+                                        saHandle.className = 'cg-drag-handle' + (isBeforeSubAct ? ' text-white' : '');
+                                        saHandle.textContent = '⋮⋮';
+                                        saHandle.title = 'Trascina per spostare questa attività nel corso';
+                                        attachHandleDrag(aRow, saHandle, function(e) {
+                                            e.stopPropagation();
+                                            existingDragState = { type: 'activity', id: a.cmid };
+                                            e.dataTransfer.effectAllowed = 'move';
+                                            e.dataTransfer.setData('text/plain', 'act:' + a.cmid);
+                                        }, function() {
+                                            existingDragState = null;
+                                            clearDropHighlights(existingCourseTree);
+                                        });
+                                        leftSubA.appendChild(saHandle);
+                                        aRow.addEventListener('dragover', function(e) {
+                                            if (!existingDragState || existingDragState.type !== 'activity' || existingDragState.id === a.cmid) return;
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            const rect = aRow.getBoundingClientRect();
+                                            aRow.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
+                                            aRow.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
+                                        });
+                                        aRow.addEventListener('dragleave', function() {
+                                            aRow.classList.remove('cg-drop-before', 'cg-drop-after');
+                                        });
+                                        aRow.addEventListener('drop', function(e) {
+                                            if (!existingDragState || existingDragState.type !== 'activity' || existingDragState.id === a.cmid) return;
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            const isBefore = aRow.classList.contains('cg-drop-before');
+                                            clearDropHighlights(existingCourseTree);
+                                            const ds = existingDragState;
+                                            existingDragState = null;
+                                            performExistingCourseMove('activity', ds.id, 'activity', a.cmid, isBefore ? 'before' : 'after');
+                                        });
+                                    }
+                                    const txtSubA = document.createElement('span');
+                                    txtSubA.innerHTML = '<span class="badge badge-info bg-info text-white mr-1">' + escHtml(a.modname) + '</span> ' +
                                         escHtml(a.name) + (a.visible === 0 ? ' <em class="text-muted">(nascosto)</em>' : '');
+                                    leftSubA.appendChild(txtSubA);
                                     const btnSubA = document.createElement('button');
                                     btnSubA.type = 'button';
                                     btnSubA.className = isBeforeSubAct ? 'btn btn-sm btn-light text-info font-weight-bold py-0 px-1' : 'btn btn-sm btn-outline-info py-0 px-1';
@@ -1028,33 +1471,29 @@ if ($saveddraft !== null):
         existingCollapseAllBtn.addEventListener('click', function() { renderExistingCourseTree(false); });
     }
 
+    if (existingRefreshBtn) {
+        existingRefreshBtn.addEventListener('click', function() {
+            const cid = targetCourseSelect ? (parseInt(targetCourseSelect.value, 10) || 0) : 0;
+            if (cid > 0) refreshExistingCourseStructure(cid);
+        });
+    }
+
     if (targetCourseSelect) {
         targetCourseSelect.addEventListener('change', async function() {
             const cid = parseInt(this.value, 10) || 0;
             targetCourseStructure = null;
             activeUpdateTarget = null;
+            if (diffSummaryBanner) diffSummaryBanner.style.display = 'none';
             updateTargetBackupBtn(cid);
             updateActiveTargetBanner();
             if (cid <= 0) {
                 targetCourseInfo.textContent = 'Selezionando un corso vedrai qui sotto la sua struttura attuale (sezioni, moduli e attività già presenti).';
+                updateExistingCourseLockBanner();
                 renderExistingCourseTree();
                 renderSelectedPlan();
                 return;
             }
-            targetCourseInfo.textContent = 'Caricamento struttura e contenuti del corso...';
-            const resp = await fetchJson({ action: 'coursestructure', courseid: cid });
-            if ((parseInt(targetCourseSelect.value, 10) || 0) !== cid) {
-                return;
-            }
-            if (resp.ok && resp.data) {
-                targetCourseStructure = resp.data;
-                updateTargetBackupBtn(resp.data.course.id, resp.data.course.backupurl);
-                targetCourseInfo.textContent = 'Caricate ' + resp.data.sections.length + ' sezioni dal corso "' + resp.data.course.fullname + '".';
-            } else {
-                targetCourseInfo.textContent = resp.error || 'Impossibile caricare la struttura del corso.';
-            }
-            renderExistingCourseTree();
-            renderSelectedPlan();
+            await refreshExistingCourseStructure(cid);
         });
     }
 
@@ -1107,9 +1546,12 @@ if ($saveddraft !== null):
                 badgeClass = 'badge-danger bg-danger text-white';
                 statusLabel = 'Errore';
             }
-            const opTag = (j.actionmode === 'update')
-                ? '<span class="badge badge-info bg-info text-white mr-1">Aggiorna</span>'
-                : '<span class="badge badge-dark bg-dark text-white mr-1">Nuovo</span>';
+            let opTag = '<span class="badge badge-dark bg-dark text-white mr-1">Nuovo</span>';
+            if (j.actionmode === 'update') {
+                opTag = '<span class="badge badge-info bg-info text-white mr-1">Aggiorna</span>';
+            } else if (j.actionmode === 'delete') {
+                opTag = '<span class="badge badge-danger bg-danger text-white mr-1">Elimina</span>';
+            }
 
             html += '<div class="list-group-item">';
             html += '<div class="d-flex justify-content-between align-items-center flex-wrap">';
@@ -1142,6 +1584,24 @@ if ($saveddraft !== null):
             } else {
                 jobsSummary.className = 'badge badge-secondary bg-secondary text-white';
                 jobsSummary.textContent = tot + (tot === 1 ? ' lavoro' : ' lavori');
+            }
+        }
+
+        // Track active/completed background deletion jobs for the selected course and auto-refresh structure.
+        const activeDel = jobs.find(j => j.actionmode === 'delete' && (j.status === 'pending' || j.status === 'running'));
+        if (activeDel) {
+            activeDeleteJobId = activeDel.id;
+            activeDeleteCourseId = activeDel.courseid || 0;
+            updateExistingCourseLockBanner();
+        } else if (activeDeleteJobId > 0) {
+            const finishedDel = jobs.find(j => j.id === activeDeleteJobId);
+            const refreshCid = activeDeleteCourseId;
+            activeDeleteJobId = 0;
+            activeDeleteCourseId = 0;
+            if (finishedDel && targetCourseStructure && targetCourseStructure.course && targetCourseStructure.course.id === refreshCid) {
+                refreshExistingCourseStructure(refreshCid);
+            } else {
+                updateExistingCourseLockBanner();
             }
         }
 
@@ -1884,41 +2344,51 @@ if ($saveddraft !== null):
         selectedPlan.forEach(function(subj, sIdx) {
             const card = document.createElement('div');
             card.className = 'cg-sel-card shadow-sm mb-2 p-2 border rounded bg-white';
-            card.setAttribute('draggable', 'true');
             card.dataset.index = sIdx;
-            card.addEventListener('dragstart', function(e) {
-                if (e.target.closest('.cg-mod-card')) return;
-                dragState = { type: 'subject', sIdx: sIdx };
-                e.dataTransfer.setData('text/plain', 'subj:' + sIdx);
-                card.style.opacity = '0.4';
-            });
-            card.addEventListener('dragend', function() {
-                dragState = null;
-                card.style.opacity = '1';
-            });
             card.addEventListener('dragover', function(e) {
-                if (!dragState || dragState.type !== 'subject') return;
+                if (!dragState || dragState.type !== 'subject' || dragState.sIdx === sIdx) return;
                 e.preventDefault();
-                card.style.borderColor = '#007bff';
+                const rect = card.getBoundingClientRect();
+                card.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
+                card.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
             });
-            card.addEventListener('dragleave', function() {
-                card.style.borderColor = '#ccc';
+            card.addEventListener('dragleave', function(e) {
+                if (!card.contains(e.relatedTarget)) {
+                    card.classList.remove('cg-drop-before', 'cg-drop-after');
+                }
             });
             card.addEventListener('drop', function(e) {
                 if (!dragState || dragState.type !== 'subject') return;
                 e.preventDefault();
-                card.style.borderColor = '#ccc';
+                const isBefore = card.classList.contains('cg-drop-before');
+                clearDropHighlights(selectedContainer);
                 const fromIdx = dragState.sIdx;
-                const toIdx = sIdx;
-                if (fromIdx !== toIdx) {
+                dragState = null;
+                if (fromIdx !== sIdx) {
                     const moved = selectedPlan.splice(fromIdx, 1)[0];
-                    selectedPlan.splice(toIdx, 0, moved);
+                    let insertIdx = isBefore ? sIdx : sIdx + 1;
+                    if (fromIdx < insertIdx) insertIdx--;
+                    selectedPlan.splice(insertIdx, 0, moved);
                     renderSelectedPlan();
                 }
             });
 
             const header = document.createElement('div');
             header.className = 'cg-sel-header';
+
+            const subjDragHandle = document.createElement('span');
+            subjDragHandle.className = 'cg-drag-handle';
+            subjDragHandle.textContent = '⋮⋮';
+            subjDragHandle.title = 'Trascina per riordinare questa materia';
+            attachHandleDrag(card, subjDragHandle, function(e) {
+                dragState = { type: 'subject', sIdx: sIdx };
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', 'subj:' + sIdx);
+            }, function() {
+                dragState = null;
+                clearDropHighlights(selectedContainer);
+            });
+            header.appendChild(subjDragHandle);
 
             const expBtn = document.createElement('button');
             expBtn.type = 'button';
@@ -2390,37 +2860,32 @@ if ($saveddraft !== null):
                 subj.modules.forEach(function(mod, mIdx) {
                     const modCard = document.createElement('div');
                     modCard.className = 'cg-mod-card';
-                    modCard.setAttribute('draggable', 'true');
-                    modCard.addEventListener('dragstart', function(e) {
-                        e.stopPropagation();
-                        dragState = { type: 'module', subjUid: subj.uid, mIdx: mIdx };
-                        e.dataTransfer.setData('text/plain', 'mod:' + subj.uid + ':' + mIdx);
-                        modCard.style.opacity = '0.4';
-                    });
-                    modCard.addEventListener('dragend', function(e) {
-                        e.stopPropagation();
-                        dragState = null;
-                        modCard.style.opacity = '1';
-                    });
                     modCard.addEventListener('dragover', function(e) {
-                        if (!dragState || dragState.type !== 'module' || dragState.subjUid !== subj.uid) return;
+                        if (!dragState || dragState.type !== 'module' || dragState.subjUid !== subj.uid || dragState.mIdx === mIdx) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        modCard.style.borderColor = '#007bff';
+                        const rect = modCard.getBoundingClientRect();
+                        modCard.classList.toggle('cg-drop-before', e.clientY < rect.top + rect.height / 2);
+                        modCard.classList.toggle('cg-drop-after', e.clientY >= rect.top + rect.height / 2);
                     });
                     modCard.addEventListener('dragleave', function(e) {
-                        e.stopPropagation();
-                        modCard.style.borderColor = '#e3e8ee';
+                        if (!modCard.contains(e.relatedTarget)) {
+                            modCard.classList.remove('cg-drop-before', 'cg-drop-after');
+                        }
                     });
                     modCard.addEventListener('drop', function(e) {
                         if (!dragState || dragState.type !== 'module' || dragState.subjUid !== subj.uid) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        modCard.style.borderColor = '#e3e8ee';
+                        const isBefore = modCard.classList.contains('cg-drop-before');
+                        clearDropHighlights(selectedContainer);
                         const fromM = dragState.mIdx;
+                        dragState = null;
                         if (fromM !== mIdx) {
                             const movedM = subj.modules.splice(fromM, 1)[0];
-                            subj.modules.splice(mIdx, 0, movedM);
+                            let insertM = isBefore ? mIdx : mIdx + 1;
+                            if (fromM < insertM) insertM--;
+                            subj.modules.splice(insertM, 0, movedM);
                             renderSelectedPlan();
                         }
                     });
@@ -2432,6 +2897,15 @@ if ($saveddraft !== null):
                     modDragHandle.className = 'cg-drag-handle';
                     modDragHandle.textContent = '⋮⋮';
                     modDragHandle.title = 'Trascina per riordinare questo modulo';
+                    attachHandleDrag(modCard, modDragHandle, function(e) {
+                        e.stopPropagation();
+                        dragState = { type: 'module', subjUid: subj.uid, mIdx: mIdx };
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', 'mod:' + subj.uid + ':' + mIdx);
+                    }, function() {
+                        dragState = null;
+                        clearDropHighlights(selectedContainer);
+                    });
                     modHeader.appendChild(modDragHandle);
 
                     const modExp = document.createElement('button');
@@ -2740,6 +3214,11 @@ if ($saveddraft !== null):
         if (mode === 'update' && (!targetCourseSelect || parseInt(targetCourseSelect.value, 10) <= 0)) {
             e.preventDefault();
             alert('Seleziona un corso esistente da aggiornare.');
+            return;
+        }
+        if (mode === 'update' && activeDeleteJobId > 0 && activeDeleteCourseId === (parseInt(targetCourseSelect.value, 10) || 0)) {
+            e.preventDefault();
+            alert('È in corso un\'eliminazione su questo corso (Job #' + activeDeleteJobId + '). Attendi il completamento e l\'aggiornamento automatico prima di avviare altre modifiche.');
             return;
         }
         const unreviewedSubj = selectedPlan.find(function(s) {

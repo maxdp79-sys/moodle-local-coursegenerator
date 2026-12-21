@@ -25,7 +25,7 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'local_coursegenerator';
-$plugin->version   = 2026121901;
+$plugin->version   = 2026122001;
 $plugin->requires  = 2025100600; // Moodle 5.1+ (tested on Moodle 5.3 with PHP 8.4).
 $plugin->maturity  = MATURITY_BETA;
-$plugin->release   = '0.4.0';
+$plugin->release   = '0.4.1';

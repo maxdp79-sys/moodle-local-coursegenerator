@@ -1,6 +1,6 @@
 # Moodle Course Generator (`local_coursegenerator`)
 
-**Version:** `0.4.0` (Beta) · **License:** GNU GPL v3.0 or later · **Component:** `local_coursegenerator`
+**Version:** `0.4.1` (Beta) · **License:** GNU GPL v3.0 or later · **Component:** `local_coursegenerator`
 
 A Moodle local plugin that automates creating, updating, and cleaning up courses directly from a server filesystem repository. Administrators can either follow a fast **Standard** folder structure (with deep recursive scanning and multi-subject/year expansion) or use **Discovery (Custom)** mode to scan arbitrary directory trees, map homogeneous file groups to active Moodle modules, fine-tune individual items manually, and execute course generation asynchronously in the background.
 
@@ -34,7 +34,7 @@ A Moodle local plugin that automates creating, updating, and cleaning up courses
    * **Create New Course:** Configure name, optional shortname, category, and course format (1 section per page where supported).
    * **Update Existing Course:** Open Moodle's course backup page (`Effettua backup del corso`) in a new tab, inspect current sections and delegated subsections (`mod_subsection`), duplicate-check against `mdl_files_reference` and content hashes, and append new subjects, modules, or single activities without overwriting existing content.
    * **⚡ Quick Differential Update:** Re-scans linked repository folders and prepares only missing/new modules or activities, pre-mapped to matching existing sections and subsections.
-   * **🗑 Selective Deletion:** Delete entire subjects (top-level sections) or single modules (`mod_subsection`) directly from the existing-course inspector with confirmation.
+   * **🗑 Async Selective Deletion & Course Reordering:** Delete entire subjects (top-level sections) or single modules (`mod_subsection`) asynchronously in the background with live progress (locking edits and auto-refreshing the tree upon completion), and reorder existing course sections, modules, and activities directly via drag-and-drop (`⋮⋮`).
 5. **Automatic Module Title Generation (Local & Optional AI/LLM):**
    * **Local heuristic (`⚡ Auto` / `⚡ Titoli auto`):** Reads headings directly from `dispensa` PDFs (pure-PHP stream + CMap decoder, falling back to `.vtt` subtitles and subfolder names) with zero external API calls.
    * **LLM / AI (`✨ AI` / `✨ Titoli AI`):** Disabled by default (`None`) so it never consumes tokens from Moodle's default AI provider unintentionally. When explicitly enabled by an administrator, supports **OpenRouter** (free tier `openrouter/free`), **OpenAI** (`api.openai.com`), **OpenAI-compatible** local/external endpoints (Ollama, LM Studio, Groq, vLLM), **Z.ai / GLM** (`glm-4.5-light`), **Google Gemini**, **Anthropic Claude**, and Moodle's `core_ai` subsystem. Topics and first-line excerpts from handouts/subtitles are sent to the configured provider; an API key may be required depending on the provider.

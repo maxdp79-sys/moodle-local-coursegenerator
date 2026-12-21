@@ -97,11 +97,40 @@ if ($action === 'coursestructure') {
     exit;
 }
 
+if ($action === 'purgecache') {
+    $res = local_coursegenerator_manager::purge_storage_and_jobs(true, false, false);
+    echo json_encode(['ok' => true, 'purged' => $res]);
+    exit;
+}
+
 if ($action === 'deletecoursetarget') {
     $courseid = required_param('courseid', PARAM_INT);
+    $targetsjson = optional_param('targets_json', '', PARAM_RAW);
+    if ($targetsjson !== '') {
+        $targets = json_decode($targetsjson, true);
+        if (!is_array($targets)) {
+            echo json_encode(['ok' => false, 'error' => 'Elenco destinazioni non valido.']);
+            exit;
+        }
+        $res = local_coursegenerator_manager::queue_bulk_delete_job($courseid, $targets);
+    } else {
+        $targettype = required_param('targettype', PARAM_ALPHA);
+        $targetid = required_param('targetid', PARAM_INT);
+        $targetname = optional_param('targetname', '', PARAM_TEXT);
+        $res = local_coursegenerator_manager::queue_delete_job($courseid, $targettype, $targetid, $targetname);
+    }
+    echo json_encode($res);
+    exit;
+}
+
+if ($action === 'movecourseitem') {
+    $courseid = required_param('courseid', PARAM_INT);
+    $itemtype = required_param('itemtype', PARAM_ALPHA);
+    $itemid = required_param('itemid', PARAM_INT);
     $targettype = required_param('targettype', PARAM_ALPHA);
     $targetid = required_param('targetid', PARAM_INT);
-    $res = local_coursegenerator_manager::delete_course_target($courseid, $targettype, $targetid);
+    $position = optional_param('position', 'before', PARAM_ALPHA);
+    $res = local_coursegenerator_manager::move_course_item($courseid, $itemtype, $itemid, $targettype, $targetid, $position);
     echo json_encode($res);
     exit;
 }

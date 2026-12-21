@@ -82,6 +82,26 @@ class local_coursegenerator_manager {
     }
 
     /**
+     * Check if a filename is metadata/system/non-usable in Moodle and should be skipped from scans.
+     */
+    private static function is_ignored_file_name(string $filename): bool {
+        if ($filename === '' || $filename === '.' || $filename === '..' || $filename[0] === '.') {
+            return true;
+        }
+        $lower = strtolower($filename);
+        if (in_array($lower, ['thumbs.db', 'desktop.ini'], true)) {
+            return true;
+        }
+        $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+        $ignoredexts = [
+            'json', 'lock', 'log', 'tmp', 'bak', 'swp', 'ini', 'cfg',
+            'yml', 'yaml', 'toml', 'py', 'pyc', 'sh', 'bat', 'cmd', 'ps1',
+            'exe', 'dll', 'so', 'md5', 'sha1', 'sha256', 'map', 'part', 'crdownload',
+        ];
+        return $ext !== '' && in_array($ext, $ignoredexts, true);
+    }
+
+    /**
      * Check if a directory name represents a pure numeric year folder (e.g. "01", "02").
      */
     private static function is_year_dirname(string $name): bool {
@@ -256,6 +276,51 @@ class local_coursegenerator_manager {
             return @unlink($file);
         }
         return true;
+    }
+
+    /**
+     * Immediately purge scan cache files, saved user drafts, and/or finished job logs.
+     */
+    public static function purge_storage_and_jobs(bool $purgecache = true, bool $purgedrafts = false, bool $purgejobs = false): array {
+        global $DB;
+
+        $counts = ['cache_files' => 0, 'draft_files' => 0, 'jobs' => 0];
+
+        $purgefiles = function(string $dir): int {
+            $removed = 0;
+            if (!is_dir($dir)) {
+                return 0;
+            }
+            $entries = @scandir($dir);
+            if ($entries === false) {
+                return 0;
+            }
+            foreach ($entries as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                $full = $dir . '/' . $entry;
+                if (is_file($full) && @unlink($full)) {
+                    $removed++;
+                }
+            }
+            return $removed;
+        };
+
+        if ($purgecache) {
+            $counts['cache_files'] = $purgefiles(self::get_storage_dir('cache'));
+        }
+        if ($purgedrafts) {
+            $counts['draft_files'] = $purgefiles(self::get_storage_dir('drafts'));
+        }
+        if ($purgejobs) {
+            $counts['jobs'] = (int)$DB->count_records_select('local_coursegenerator_jobs', "status IN ('completed', 'failed')");
+            if ($counts['jobs'] > 0) {
+                $DB->delete_records_select('local_coursegenerator_jobs', "status IN ('completed', 'failed')");
+            }
+        }
+
+        return $counts;
     }
 
     /**
@@ -819,7 +884,7 @@ class local_coursegenerator_manager {
         }
 
         $relclean = trim(str_replace('\\', '/', $relpath), '/');
-        $cachekey = 'standard_v2:' . realpath($repopath) . ':' . $relclean;
+        $cachekey = 'standard_v3:' . realpath($repopath) . ':' . $relclean;
         if ($cached = self::get_scan_cache($cachekey, $dir, $forcerescan)) {
             return $cached;
         }
@@ -1146,13 +1211,10 @@ class local_coursegenerator_manager {
         }
         $files = [];
         foreach ($entries as $entry) {
-            if ($entry === '.' || $entry === '..' || $entry[0] === '.') {
+            if (self::is_ignored_file_name($entry)) {
                 continue;
             }
             if (!is_file($dir . '/' . $entry)) {
-                continue;
-            }
-            if (strtolower($entry) === 'thumbs.db') {
                 continue;
             }
             $files[] = $entry;
@@ -1327,7 +1389,7 @@ class local_coursegenerator_manager {
         }
 
         $relclean = trim(str_replace('\\', '/', $relpath), '/');
-        $cachekey = 'discover:' . realpath($repopath) . ':' . $relclean . ':' . $roleoverride;
+        $cachekey = 'discover_v2:' . realpath($repopath) . ':' . $relclean . ':' . $roleoverride;
         if ($cached = self::get_scan_cache($cachekey, $dir, $forcerescan)) {
             return $cached;
         }
@@ -1358,7 +1420,7 @@ class local_coursegenerator_manager {
                         continue;
                     }
                     $dirs[] = $entry;
-                } else if (is_file($full) && strtolower($entry) !== 'thumbs.db') {
+                } else if (is_file($full) && !self::is_ignored_file_name($entry)) {
                     $files[] = $entry;
                 }
             }
@@ -1931,45 +1993,353 @@ class local_coursegenerator_manager {
     }
 
     /**
+     * Queue a background deletion job for a single section (Subject) or delegated subsection (Module).
+     */
+    public static function queue_delete_job(int $courseid, string $targettype, int $targetid, string $targetname = ''): array {
+        return self::queue_bulk_delete_job($courseid, [[
+            'type' => $targettype,
+            'id' => $targetid,
+            'name' => $targetname,
+        ]]);
+    }
+
+    /**
+     * Queue a single background deletion job for one or more sections/subsections in a course.
+     */
+    public static function queue_bulk_delete_job(int $courseid, array $targets): array {
+        global $DB, $USER;
+
+        $course = $DB->get_record('course', ['id' => $courseid], 'id, fullname');
+        if (!$course) {
+            return ['ok' => false, 'error' => 'Corso non trovato.'];
+        }
+
+        $clean = [];
+        $seen = [];
+        $totalitems = 0;
+        $names = [];
+        foreach ($targets as $t) {
+            $ttype = (string)($t['type'] ?? '');
+            $tid = (int)($t['id'] ?? 0);
+            $tname = trim((string)($t['name'] ?? ''));
+            if (!in_array($ttype, ['section', 'subsection'], true) || $tid <= 0) {
+                continue;
+            }
+            $key = $ttype . ':' . $tid;
+            if (isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+
+            if ($ttype === 'section') {
+                $sec = $DB->get_record('course_sections', ['id' => $tid, 'course' => $courseid]);
+                if (!$sec || !empty($sec->component) || (int)$sec->section === 0) {
+                    continue;
+                }
+                if ($tname === '') {
+                    $tname = ($sec->name !== null && $sec->name !== '') ? $sec->name : ('Sezione ' . $sec->section);
+                }
+                $seqids = array_filter(array_map('intval', explode(',', (string)$sec->sequence)));
+                $totalitems += max(1, count($seqids));
+            } else {
+                $cm = $DB->get_record('course_modules', ['id' => $tid, 'course' => $courseid]);
+                if (!$cm) {
+                    continue;
+                }
+                $delsec = $DB->get_record('course_sections', ['course' => $courseid, 'component' => 'mod_subsection', 'itemid' => $cm->instance]);
+                if ($delsec) {
+                    if ($tname === '' && $delsec->name !== null && $delsec->name !== '') {
+                        $tname = $delsec->name;
+                    }
+                    $seqids = array_filter(array_map('intval', explode(',', (string)$delsec->sequence)));
+                    $totalitems += max(1, count($seqids));
+                } else {
+                    $totalitems += 1;
+                }
+            }
+            $clean[] = ['type' => $ttype, 'id' => $tid, 'name' => $tname];
+            if ($tname !== '') {
+                $names[] = $tname;
+            }
+        }
+
+        if (empty($clean)) {
+            return ['ok' => false, 'error' => 'Nessun elemento valido selezionato per l\'eliminazione.'];
+        }
+
+        // Delete subsections before top-level sections so overlapping parent+child selections never clash.
+        usort($clean, function($a, $b) {
+            if ($a['type'] === $b['type']) {
+                return 0;
+            }
+            return ($a['type'] === 'subsection') ? -1 : 1;
+        });
+
+        $now = time();
+        $summary = count($clean) === 1
+            ? ($names[0] ?? $clean[0]['type'])
+            : (count($clean) . ' elementi (' . implode(', ', array_slice($names, 0, 2)) . (count($names) > 2 ? '…' : '') . ')');
+        $label = "{$course->fullname} — Elimina: {$summary}";
+        $job = (object)[
+            'userid' => (int)$USER->id,
+            'actionmode' => 'delete',
+            'coursename' => \core_text::substr($label, 0, 255),
+            'courseid' => $courseid,
+            'status' => 'pending',
+            'total_items' => max(1, $totalitems),
+            'processed_items' => 0,
+            'progress_message' => 'In coda per eliminazione in background...',
+            'error_message' => null,
+            'timecreated' => $now,
+            'timemodified' => $now,
+        ];
+        $jobid = (int)$DB->insert_record('local_coursegenerator_jobs', $job);
+
+        $task = new \local_coursegenerator\task\generate_course_task();
+        $task->set_userid((int)$USER->id);
+        $task->set_custom_data([
+            'jobid' => $jobid,
+            'userid' => (int)$USER->id,
+            'actionmode' => 'delete',
+            'targetcourseid' => $courseid,
+            'targetsjson' => json_encode($clean),
+            'targetname' => $summary,
+        ]);
+        \core\task\manager::queue_adhoc_task($task);
+
+        return ['ok' => true, 'queued' => true, 'jobid' => $jobid, 'courseid' => $courseid, 'targets_count' => count($clean)];
+    }
+
+    /**
+     * Delete multiple sections/subsections in sequence inside a background task, reporting aggregate progress.
+     */
+    public static function delete_course_targets_batch(int $courseid, array $targets, ?callable $progresscb = null): array {
+        $totaldeleted = 0;
+        $errors = [];
+
+        foreach ($targets as $idx => $t) {
+            $ttype = (string)($t['type'] ?? '');
+            $tid = (int)($t['id'] ?? 0);
+            $tname = (string)($t['name'] ?? '');
+            if ($tid <= 0) {
+                continue;
+            }
+            $base = $totaldeleted;
+            $subcb = function(int $done, string $msg) use ($progresscb, $base, $idx, $targets, $tname): void {
+                if ($progresscb !== null) {
+                    $prefix = count($targets) > 1 ? ('[' . ($idx + 1) . '/' . count($targets) . ($tname !== '' ? " {$tname}" : '') . '] ') : '';
+                    $progresscb($base + $done, $prefix . $msg);
+                }
+            };
+            $res = self::delete_course_target($courseid, $ttype, $tid, $subcb, count($targets) > 1);
+            if (!empty($res['ok'])) {
+                $totaldeleted += (int)($res['deleted_count'] ?? 0);
+            } else if (!empty($res['error'])) {
+                $errors[] = $res['error'];
+            }
+        }
+
+        if ($totaldeleted === 0 && !empty($errors)) {
+            return ['ok' => false, 'error' => implode(' | ', $errors)];
+        }
+        return [
+            'ok' => true,
+            'deleted_count' => max(1, $totaldeleted),
+            'messages' => $errors,
+        ];
+    }
+
+    /**
      * Delete a top-level section (Subject) or a delegated subsection (Module) from an existing course.
      */
-    public static function delete_course_target(int $courseid, string $targettype, int $targetid): array {
+    public static function delete_course_target(
+        int $courseid,
+        string $targettype,
+        int $targetid,
+        ?callable $progresscb = null,
+        bool $ignoremissing = false
+    ): array {
         global $DB, $CFG;
 
         require_once($CFG->dirroot . '/course/lib.php');
         \core_php_time_limit::raise(0);
 
         $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
-        if ($targettype === 'section') {
-            $sec = $DB->get_record('course_sections', ['id' => $targetid, 'course' => $courseid]);
-            if (!$sec || !empty($sec->component) || (int)$sec->section === 0) {
-                return ['ok' => false, 'error' => 'Sezione non valida o non eliminabile (la sezione 0 non può essere eliminata).'];
+        $deletedcount = 0;
+
+        try {
+            if ($targettype === 'section') {
+                $sec = $DB->get_record('course_sections', ['id' => $targetid, 'course' => $courseid]);
+                if (!$sec) {
+                    return $ignoremissing
+                        ? ['ok' => true, 'deleted_count' => 0]
+                        : ['ok' => false, 'error' => 'Sezione non trovata nel corso.'];
+                }
+                if (!empty($sec->component) || (int)$sec->section === 0) {
+                    return ['ok' => false, 'error' => 'Sezione non valida o non eliminabile (la sezione 0 non può essere eliminata).'];
+                }
+                $seqids = array_values(array_filter(array_map('intval', explode(',', (string)$sec->sequence))));
+                if ($progresscb !== null) {
+                    $progresscb(0, 'Eliminazione attività nella sezione...');
+                }
+                foreach ($seqids as $cmid) {
+                    \core_courseformat\formatactions::cm($courseid)->delete($cmid);
+                    $deletedcount++;
+                    if ($progresscb !== null) {
+                        $progresscb($deletedcount, "Rimosso elemento {$deletedcount}/" . count($seqids));
+                    }
+                }
+                rebuild_course_cache($courseid, true);
+                $modinfo = get_fast_modinfo($course);
+                $secinfo = $modinfo->get_section_info_by_id((int)$sec->id);
+                if ($secinfo) {
+                    $deleted = course_delete_section($course, $secinfo, true, false);
+                    if (!$deleted) {
+                        return ['ok' => false, 'error' => 'Impossibile eliminare la sezione dal formato del corso.'];
+                    }
+                }
+                rebuild_course_cache($courseid, true);
+                $deletedcount = max(1, $deletedcount);
+            } else if ($targettype === 'subsection') {
+                $cm = $DB->get_record('course_modules', ['id' => $targetid, 'course' => $courseid]);
+                if (!$cm) {
+                    return $ignoremissing
+                        ? ['ok' => true, 'deleted_count' => 0]
+                        : ['ok' => false, 'error' => 'Modulo (sottosezione) non trovato nel corso.'];
+                }
+                $delsec = $DB->get_record('course_sections', ['course' => $courseid, 'component' => 'mod_subsection', 'itemid' => $cm->instance]);
+                if ($delsec && !empty($delsec->sequence)) {
+                    $seqids = array_values(array_filter(array_map('intval', explode(',', (string)$delsec->sequence))));
+                    if ($progresscb !== null) {
+                        $progresscb(0, 'Eliminazione attività nel modulo...');
+                    }
+                    foreach ($seqids as $childcmid) {
+                        \core_courseformat\formatactions::cm($courseid)->delete($childcmid);
+                        $deletedcount++;
+                        if ($progresscb !== null) {
+                            $progresscb($deletedcount, "Rimosso elemento {$deletedcount}/" . count($seqids));
+                        }
+                    }
+                }
+                \core_courseformat\formatactions::cm($courseid)->delete((int)$cm->id);
+                rebuild_course_cache($courseid, true);
+                $deletedcount = max(1, $deletedcount);
+            } else {
+                return ['ok' => false, 'error' => 'Tipo di destinazione non valido.'];
             }
-            $modinfo = get_fast_modinfo($course);
-            $secinfo = $modinfo->get_section_info((int)$sec->section);
-            if (!$secinfo) {
-                return ['ok' => false, 'error' => 'Sezione non trovata nella cache del corso.'];
-            }
-            $deleted = course_delete_section($course, $secinfo, true, false);
-            if (!$deleted) {
-                return ['ok' => false, 'error' => 'Impossibile eliminare la sezione dal formato del corso.'];
-            }
-            rebuild_course_cache($courseid, true);
-        } else if ($targettype === 'subsection') {
-            $cm = $DB->get_record('course_modules', ['id' => $targetid, 'course' => $courseid]);
-            if (!$cm) {
-                return ['ok' => false, 'error' => 'Modulo (sottosezione) non trovato nel corso.'];
-            }
-            course_delete_module($cm->id);
-            rebuild_course_cache($courseid, true);
-        } else {
-            return ['ok' => false, 'error' => 'Tipo di destinazione non valido.'];
+        } catch (Throwable $e) {
+            return ['ok' => false, 'error' => $e->getMessage()];
         }
 
         return [
             'ok' => true,
+            'deleted_count' => $deletedcount,
             'structure' => self::get_course_structure($courseid),
         ];
+    }
+
+    /**
+     * Move a section, delegated subsection, or activity within an existing course using Moodle 5.x formatactions.
+     */
+    public static function move_course_item(
+        int $courseid,
+        string $itemtype,
+        int $itemid,
+        string $targettype,
+        int $targetid,
+        string $position = 'before'
+    ): array {
+        global $DB, $CFG;
+
+        require_once($CFG->dirroot . '/course/lib.php');
+
+        $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        $position = ($position === 'after' || $position === 'end') ? $position : 'before';
+
+        try {
+            $modinfo = get_fast_modinfo($course);
+
+            if ($itemtype === 'section') {
+                if ($targettype !== 'section') {
+                    return ['ok' => false, 'error' => 'Una sezione può essere spostata solo tra sezioni.'];
+                }
+                $src = $modinfo->get_section_info_by_id($itemid);
+                $dst = $modinfo->get_section_info_by_id($targetid);
+                if (!$src || !$dst || !empty($src->component) || !empty($dst->component) || $src->sectionnum == 0 || $dst->sectionnum == 0) {
+                    return ['ok' => false, 'error' => 'Sezioni non valide per lo spostamento.'];
+                }
+                if ($src->id === $dst->id) {
+                    return ['ok' => true, 'structure' => self::get_course_structure($courseid)];
+                }
+                $targetpos = (int)$dst->sectionnum;
+                if ($position === 'after' && $src->sectionnum > $dst->sectionnum) {
+                    $targetpos++;
+                } else if ($position === 'before' && $src->sectionnum < $dst->sectionnum) {
+                    $targetpos--;
+                }
+                if ($targetpos >= 1 && $targetpos !== (int)$src->sectionnum) {
+                    \core_courseformat\formatactions::section($course)->move_at($src, $targetpos);
+                    rebuild_course_cache($courseid, true);
+                }
+                return ['ok' => true, 'structure' => self::get_course_structure($courseid)];
+            }
+
+            if ($itemtype === 'subsection' || $itemtype === 'activity') {
+                $src = $DB->get_record('course_modules', ['id' => $itemid, 'course' => $courseid]);
+                if (!$src) {
+                    return ['ok' => false, 'error' => 'Elemento da spostare non trovato.'];
+                }
+                $srcmodname = $DB->get_field('modules', 'name', ['id' => $src->module]);
+                $isissub = ($srcmodname === 'subsection');
+                $cmactions = \core_courseformat\formatactions::cm($course);
+
+                if ($targettype === 'section') {
+                    $dstsec = $DB->get_record('course_sections', ['id' => $targetid, 'course' => $courseid]);
+                    if (!$dstsec) {
+                        return ['ok' => false, 'error' => 'Sezione di destinazione non trovata.'];
+                    }
+                    if ($isissub && !empty($dstsec->component)) {
+                        return ['ok' => false, 'error' => 'Non è possibile annidare un modulo dentro un altro modulo.'];
+                    }
+                    $cmactions->move_end_section((int)$src->id, (int)$dstsec->id);
+                    rebuild_course_cache($courseid, true);
+                    return ['ok' => true, 'structure' => self::get_course_structure($courseid)];
+                }
+
+                $dst = $DB->get_record('course_modules', ['id' => $targetid, 'course' => $courseid]);
+                if (!$dst) {
+                    return ['ok' => false, 'error' => 'Destinazione non trovata.'];
+                }
+                if ((int)$src->id === (int)$dst->id) {
+                    return ['ok' => true, 'structure' => self::get_course_structure($courseid)];
+                }
+                $dstsec = $DB->get_record('course_sections', ['id' => $dst->section, 'course' => $courseid]);
+                if ($isissub && $dstsec && !empty($dstsec->component)) {
+                    return ['ok' => false, 'error' => 'Non è possibile annidare un modulo dentro un altro modulo.'];
+                }
+
+                if ($position === 'after' && $dstsec) {
+                    $seqids = array_values(array_filter(array_map('intval', explode(',', (string)$dstsec->sequence))));
+                    $idx = array_search((int)$dst->id, $seqids, true);
+                    if ($idx !== false && isset($seqids[$idx + 1])) {
+                        $nextcmid = $seqids[$idx + 1];
+                        if ($nextcmid !== (int)$src->id) {
+                            $cmactions->move_before((int)$src->id, $nextcmid);
+                        }
+                    } else {
+                        $cmactions->move_end_section((int)$src->id, (int)$dstsec->id);
+                    }
+                } else {
+                    $cmactions->move_before((int)$src->id, (int)$dst->id);
+                }
+                rebuild_course_cache($courseid, true);
+                return ['ok' => true, 'structure' => self::get_course_structure($courseid)];
+            }
+
+            return ['ok' => false, 'error' => 'Tipo di elemento non valido.'];
+        } catch (Throwable $e) {
+            return ['ok' => false, 'error' => $e->getMessage()];
+        }
     }
 
     /**
@@ -2054,6 +2424,7 @@ class local_coursegenerator_manager {
         $diffsubjects = [];
         $skippedexisting = 0;
         $newactscount = 0;
+        $newextracount = 0;
 
         foreach ($deduppaths as $cpath) {
             $scan = self::inspect_folder($repopath, $cpath, true);
@@ -2122,14 +2493,44 @@ class local_coursegenerator_manager {
                 foreach (($subj['modules'] ?? []) as $mod) {
                     $modnorm = $normstr($mod['title']);
                     $modnum = (string)($mod['modnum'] ?? '');
+                    $modpref = trim(str_replace('\\', '/', (string)($mod['relpath'] ?? '')), '/');
+                    if ($modpref !== '') {
+                        $modpref .= '/';
+                    }
                     $matchedsub = null;
                     if ($matchedsec !== null) {
-                        foreach (($matchedsec['subsections'] ?? []) as $sub) {
-                            $subnorm = $normstr($sub['name']);
-                            if ($subnorm === $modnorm || ($modnum !== '' && preg_match('/^modulo\s*0*' . preg_quote($modnum, '/') . '\b/i', $subnorm))) {
-                                $matchedsub = $sub;
-                                break;
+                        // Prefer exact repository ref prefix match so renamed subsections still match reliably.
+                        if ($modpref !== '') {
+                            foreach (($matchedsec['subsections'] ?? []) as $sub) {
+                                foreach (($sub['activities'] ?? []) as $sa) {
+                                    foreach (($sa['refs'] ?? []) as $sr) {
+                                        if (strpos($sr, $modpref) === 0) {
+                                            $matchedsub = $sub;
+                                            break 3;
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        if ($matchedsub === null) {
+                            foreach (($matchedsec['subsections'] ?? []) as $sub) {
+                                $subnorm = $normstr($sub['name']);
+                                if ($subnorm === $modnorm || ($modnum !== '' && preg_match('/^modulo\s*0*' . preg_quote($modnum, '/') . '\b/i', $subnorm))) {
+                                    $matchedsub = $sub;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Collect content hashes scoped to the matched subsection (or matched top section if none).
+                    $scopedhashes = [];
+                    $scopeacts = $matchedsub !== null
+                        ? ($matchedsub['activities'] ?? [])
+                        : ($matchedsec !== null ? ($matchedsec['activities'] ?? []) : []);
+                    foreach ($scopeacts as $ea) {
+                        foreach (($ea['hashes'] ?? []) as $eh) {
+                            $scopedhashes[$eh] = true;
                         }
                     }
 
@@ -2137,17 +2538,30 @@ class local_coursegenerator_manager {
                     foreach (($mod['activities'] ?? []) as $act) {
                         $r = ltrim(str_replace('\\', '/', (string)($act['relpath'] ?? '')), '/');
                         $h = (string)($act['hash'] ?? '');
-                        $exists = ($r !== '' && isset($refsmap[$r])) || ($h !== '' && isset($hashes[$h]));
+                        $exists = ($r !== '' && isset($refsmap[$r]));
+                        if (!$exists && $h !== '') {
+                            // For embedded activities (e.g. H5P) match within the same module/section; otherwise check course hashes only when relpath is empty.
+                            if ($matchedsub !== null || $matchedsec !== null) {
+                                $exists = isset($scopedhashes[$h]);
+                            } else if ($r === '') {
+                                $exists = isset($hashes[$h]);
+                            }
+                        }
                         if (!$exists && $matchedsub !== null) {
                             $actnamelow = $normstr($act['name'] ?? '');
                             $actfilelow = $normstr($act['filename'] ?? '');
                             foreach ($matchedsub['activities'] as $ea) {
-                                if ($normstr($ea['name']) === $actnamelow) {
+                                // Only fall back to name/filename matching when the existing activity has no repository reference of its own,
+                                // so generic filenames like "dispensa.pdf" from part 1 never hide a newly added part 2.
+                                if (!empty($ea['refs'])) {
+                                    continue;
+                                }
+                                if ($actnamelow !== '' && $normstr($ea['name']) === $actnamelow) {
                                     $exists = true;
                                     break;
                                 }
                                 foreach ($ea['filenames'] ?? [] as $fn) {
-                                    if ($normstr($fn) === $actfilelow) {
+                                    if ($actfilelow !== '' && $normstr($fn) === $actfilelow) {
                                         $exists = true;
                                         break 2;
                                     }
@@ -2177,16 +2591,33 @@ class local_coursegenerator_manager {
                 }
 
                 // Filter extra_groups to only files not already in the course.
+                $sechashes = [];
+                if ($matchedsec !== null) {
+                    foreach (($matchedsec['activities'] ?? []) as $sa) {
+                        foreach (($sa['hashes'] ?? []) as $eh) {
+                            $sechashes[$eh] = true;
+                        }
+                    }
+                    foreach (($matchedsec['subsections'] ?? []) as $sub) {
+                        foreach (($sub['activities'] ?? []) as $sa) {
+                            foreach (($sa['hashes'] ?? []) as $eh) {
+                                $sechashes[$eh] = true;
+                            }
+                        }
+                    }
+                }
                 $newextras = [];
                 foreach (($subj['extra_groups'] ?? []) as $eg) {
                     $missingfiles = [];
                     foreach (($eg['files'] ?? []) as $ef) {
                         $r = ltrim(str_replace('\\', '/', (string)($ef['relpath'] ?? '')), '/');
                         $h = (string)($ef['hash'] ?? '');
-                        if (($r !== '' && isset($refsmap[$r])) || ($h !== '' && isset($hashes[$h]))) {
+                        $efexists = ($r !== '' && isset($refsmap[$r])) || ($h !== '' && isset($sechashes[$h]));
+                        if ($efexists) {
                             $skippedexisting++;
                         } else {
                             $missingfiles[] = $ef;
+                            $newextracount++;
                         }
                     }
                     if (!empty($missingfiles)) {
@@ -2217,6 +2648,7 @@ class local_coursegenerator_manager {
             'scanned_paths' => $deduppaths,
             'subjects' => $diffsubjects,
             'new_activities_count' => $newactscount,
+            'new_extra_files_count' => $newextracount,
             'skipped_existing_count' => $skippedexisting,
         ];
     }
