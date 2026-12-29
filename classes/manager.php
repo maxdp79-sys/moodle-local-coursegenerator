@@ -72,10 +72,10 @@ class local_coursegenerator_manager {
             return true;
         }
         $lower = strtolower($name);
-        if ($lower === 'slides' || $lower === 'images') {
+        if (in_array($lower, ['slides', 'images', 'img', 'assets', 'preview_png'], true)) {
             return true;
         }
-        if (preg_match('/^m\d+_(slides|images)$/i', $name)) {
+        if (preg_match('/^m\d+_(slides|images|img|assets)$/i', $name)) {
             return true;
         }
         return false;
@@ -93,6 +93,13 @@ class local_coursegenerator_manager {
             return true;
         }
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+        if ($ext === 'svg') {
+            // Keep SVG files if they contain "mappa" in their filename.
+            if (strpos($lower, 'mappa') !== false) {
+                return false;
+            }
+            return true;
+        }
         $ignoredexts = [
             'json', 'lock', 'log', 'tmp', 'bak', 'swp', 'ini', 'cfg',
             'yml', 'yaml', 'toml', 'py', 'pyc', 'sh', 'bat', 'cmd', 'ps1',
@@ -648,6 +655,12 @@ class local_coursegenerator_manager {
             return ['standard' => false, 'role' => 'extra_h5p'];
         }
 
+        if ($ext === 'svg' || $ext === 'png' || $ext === 'jpg' || $ext === 'jpeg') {
+            if (strpos($base, 'mappa') !== false) {
+                return ['standard' => true, 'role' => 'mappa'];
+            }
+        }
+
         return ['standard' => false, 'role' => 'extra_other'];
     }
 
@@ -723,14 +736,15 @@ class local_coursegenerator_manager {
         }
 
         if (in_array($ext, ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'], true)) {
-            $allowed = array_values(array_intersect(['label', 'resource', 'page', 'folder'], array_keys($availablemods)));
+            $isapmap = (strpos($base, 'mappa') !== false);
+            $allowed = array_values(array_intersect(['resource', 'page', 'label', 'folder'], array_keys($availablemods)));
             return [
-                'category' => 'image',
-                'default_action' => 'ignore',
+                'category' => $isapmap ? 'mappa' : 'image',
+                'default_action' => $isapmap ? 'use' : 'ignore',
                 'suggested_modtype' => isset($availablemods['resource']) ? 'resource' : 'label',
                 'suggested_storage' => 'linked',
                 'allowed_modtypes' => $allowed,
-                'reason' => 'Immagine (mappa/infografica): Etichetta inline, Risorsa File o Ignora',
+                'reason' => $isapmap ? 'Mappa concettuale / mentale SVG o immagine' : 'Immagine: Etichetta inline, Risorsa File o Ignora',
             ];
         }
 
@@ -1261,6 +1275,7 @@ class local_coursegenerator_manager {
             'slides' => [],
             'other' => [],
             'h5p' => [],
+            'mappa' => [],
         ];
 
         foreach ($files as $file) {
@@ -1302,6 +1317,19 @@ class local_coursegenerator_manager {
                         'modtype' => 'resource',
                         'storage' => 'linked',
                         'name' => 'slides',
+                        'filename' => $file,
+                        'relpath' => $filerel,
+                        'dir_relpath' => $relpath,
+                        'partnum' => $partnum,
+                        'hash' => $fhash,
+                    ];
+                } else if ($cls['role'] === 'mappa') {
+                    $mapname = ucwords(str_replace('_', ' ', pathinfo($file, PATHINFO_FILENAME)));
+                    $buckets['mappa'][] = [
+                        'type' => 'mappa',
+                        'modtype' => 'resource',
+                        'storage' => 'linked',
+                        'name' => $mapname,
                         'filename' => $file,
                         'relpath' => $filerel,
                         'dir_relpath' => $relpath,
@@ -1375,13 +1403,14 @@ class local_coursegenerator_manager {
             ];
         }
 
-        // Order inside folder: video -> dispensa -> slides -> other -> h5p (test always last).
+        // Order inside folder: video -> dispensa -> slides -> other -> h5p (test) -> mappa (last).
         return array_merge(
             $buckets['video'],
             $buckets['dispensa'],
             $buckets['slides'],
             $buckets['other'],
-            $buckets['h5p']
+            $buckets['h5p'],
+            $buckets['mappa']
         );
     }
 
@@ -1656,8 +1685,8 @@ class local_coursegenerator_manager {
             }
         }
 
-        // Sort modules and activities cleanly (keeping folders grouped and H5P tests last).
-        $typeprio = ['video' => 1, 'audio' => 1, 'dispensa' => 2, 'pdf' => 2, 'slides' => 3, 'h5p' => 9];
+        // Sort modules and activities cleanly (keeping folders grouped and maps after H5P tests).
+        $typeprio = ['video' => 1, 'audio' => 1, 'dispensa' => 2, 'pdf' => 2, 'slides' => 3, 'other' => 5, 'h5p' => 8, 'mappa' => 9];
         $out = [];
         foreach ($subjects as $s) {
             $mods = array_values($s['modules']);
@@ -2579,20 +2608,21 @@ class local_coursegenerator_manager {
                     foreach (($mod['activities'] ?? []) as $act) {
                         $r = ltrim(str_replace('\\', '/', (string)($act['relpath'] ?? '')), '/');
                         $h = (string)($act['hash'] ?? '');
-                        $exists = ($r !== '' && isset($refsmap[$r]));
-                        if (!$exists && $h !== '' && (($act['storage'] ?? '') === 'embedded' || $r === '')) {
-                            if ($matchedsub !== null || $matchedsec !== null) {
-                                $exists = isset($scopedhashes[$h]);
-                            } else if ($r === '') {
-                                $exists = isset($hashes[$h]);
-                            }
+                        $islinkable = ($act['storage'] ?? '') === 'linked' || in_array($act['type'] ?? '', ['video', 'dispensa', 'slides', 'mappa', 'pdf', 'audio'], true);
+
+                        $exists = false;
+                        if ($islinkable) {
+                            // Linked resources: check if the exact repository reference is already linked in the course.
+                            $exists = ($r !== '' && isset($refsmap[$r]));
+                        } else {
+                            // Embedded resources (e.g. H5P tests): check if content hash matches existing course items.
+                            $exists = ($h !== '' && (isset($scopedhashes[$h]) || isset($hashes[$h])));
                         }
+
                         if (!$exists && $matchedsub !== null) {
                             $actnamelow = $normstr($act['name'] ?? '');
                             $actfilelow = $normstr($act['filename'] ?? '');
                             foreach ($matchedsub['activities'] as $ea) {
-                                // Only fall back to name/filename matching when the existing activity has no repository reference of its own,
-                                // so generic filenames like "dispensa.pdf" from part 1 never hide a newly added part 2.
                                 if (!empty($ea['refs'])) {
                                     continue;
                                 }
@@ -2608,6 +2638,7 @@ class local_coursegenerator_manager {
                                 }
                             }
                         }
+
                         if ($exists) {
                             $skippedexisting++;
                         } else {

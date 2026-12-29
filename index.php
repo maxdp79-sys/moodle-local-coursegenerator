@@ -1956,7 +1956,7 @@ if ($saveddraft !== null):
 
     function sortModuleActivities(mod) {
         if (!mod || !Array.isArray(mod.activities)) return;
-        const typeRank = { video: 10, audio: 10, dispensa: 20, slides: 30, pdf: 40, image: 40, text: 40, archive: 40, other: 40, h5p: 90 };
+        const typeRank = { video: 10, audio: 10, dispensa: 20, slides: 30, pdf: 40, image: 40, text: 40, archive: 40, other: 40, h5p: 80, mappa: 90 };
         const modRel = String(mod.relpath || '').replace(/\/+$/, '');
         mod.activities.forEach(function(a, idx) { a._origIdx = idx; });
         mod.activities.sort(function(a, b) {
