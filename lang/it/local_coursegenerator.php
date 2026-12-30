@@ -50,6 +50,11 @@ $string['llm_model_desc'] = 'Lascia vuoto per usare il modello predefinito del p
 $string['llm_apikey'] = 'API Key LLM';
 $string['llm_apikey_desc'] = 'Chiave API del provider selezionato (salvata nella configurazione Moodle; non necessaria con Moodle <code>core_ai</code> o endpoint locali senza autenticazione come Ollama).';
 
+$string['maps_heading'] = 'Mappe Mentali e Concettuali Interattive (SVG)';
+$string['maps_heading_desc'] = 'Le mappe SVG che contengono <code>mappa</code> o <code>map</code> nel nome vengono importate come attività interattive collegate alla dispensa PDF della stessa cartella e, se configurato, interrogate anche sul DB RAG.';
+$string['rag_endpoint'] = 'Endpoint API RAG (opzionale)';
+$string['rag_endpoint_desc'] = 'URL base del servizio API RAG opzionale usato dal visualizzatore interattivo delle mappe (es. <code>http://host:8006</code>, interroga <code>POST /query</code>). Lascia vuoto per mantenere solo il collegamento diretto alla dispensa PDF.';
+
 $string['privacy:metadata'] = 'Il plugin Course Generator non memorizza dati personali al di fuori dei log di esecuzione dei job e delle bozze temporanee di configurazione.';
 $string['privacy:metadata:local_coursegenerator_jobs'] = 'Informazioni sui job di creazione, aggiornamento ed eliminazione corsi avviati dagli utenti (rimossi periodicamente dal task di pulizia).';
 $string['privacy:metadata:local_coursegenerator_jobs:userid'] = 'ID dell\'utente che ha richiesto l\'operazione sul corso.';

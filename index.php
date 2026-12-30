@@ -261,6 +261,7 @@ if ($saveddraft !== null):
                         </div>
                     </div>
                     <div id="cg-diff-summary-banner" class="alert alert-info py-1 px-2 mb-2" style="display:none; font-size:13px;"></div>
+                    <div id="cg-diff-audit-box" class="bg-white border rounded p-2 mb-2" style="display:none; font-size:13px;"></div>
                     <div id="cg-active-target-banner" class="alert alert-secondary py-1 px-2 mb-2 d-flex justify-content-between align-items-center flex-wrap" style="font-size:13px;">
                         <span id="cg-active-target-text">Destinazione predefinita: <strong>+ Nuova sezione in fondo</strong> (clicca su una sezione, modulo o attività qui sotto per fissarla come destinazione attiva — trascina con <strong>⋮⋮</strong> per riordinare nel corso)</span>
                         <button type="button" class="btn btn-sm btn-outline-secondary py-0" id="cg-clear-active-target" style="display:none;">Ripristina (+ Nuova sezione)</button>
@@ -440,6 +441,7 @@ if ($saveddraft !== null):
     const existingRefreshBtn = document.getElementById('cg-existing-refresh-btn');
     const existingStatusBanner = document.getElementById('cg-existing-status-banner');
     const diffSummaryBanner = document.getElementById('cg-diff-summary-banner');
+    const diffAuditBox = document.getElementById('cg-diff-audit-box');
     const existingCourseTree = document.getElementById('cg-existing-course-tree');
     const existingFilterInput = document.getElementById('cg-existing-filter');
     const existingExpandAllBtn = document.getElementById('cg-existing-expand-all');
@@ -813,7 +815,7 @@ if ($saveddraft !== null):
                 alert('Seleziona prima un corso esistente.');
                 return;
             }
-            const explicitPaths = selectedPlan.map(s => s.source_relpath || s.relpath).filter(Boolean);
+            const explicitPaths = Array.from(new Set(selectedPlan.map(s => s.source_relpath || s.relpath).filter(Boolean)));
             quickDiffBtn.disabled = true;
             const origText = quickDiffBtn.textContent;
             quickDiffBtn.textContent = 'Analisi novità…';
@@ -823,7 +825,38 @@ if ($saveddraft !== null):
                     courseid: cid,
                     paths_json: JSON.stringify(explicitPaths)
                 });
+                const renderDiffAudit = function(data) {
+                    if (!diffAuditBox) return;
+                    const presentCnt = data.skipped_existing_count || 0;
+                    const newCnt = data.new_activities_count || 0;
+                    const extraCnt = data.new_extra_files_count || 0;
+                    const missCnt = data.missing_in_repo_count || 0;
+                    const missList = Array.isArray(data.missing_in_repo) ? data.missing_in_repo : [];
+                    let html = '<div class="d-flex flex-wrap align-items-center" style="gap:8px;">'
+                        + '<span class="badge bg-success text-white px-2 py-1">✓ Presenti in entrambi: ' + presentCnt + '</span>'
+                        + '<span class="badge ' + (newCnt > 0 ? 'bg-primary' : 'bg-secondary') + ' text-white px-2 py-1">+ Mancanti nel corso (standard): ' + newCnt + '</span>'
+                        + (extraCnt > 0 ? ('<span class="badge bg-info text-white px-2 py-1">? Extra nel repository: ' + extraCnt + '</span>') : '')
+                        + '<span class="badge ' + (missCnt > 0 ? 'bg-danger' : 'bg-secondary') + ' text-white px-2 py-1">⚠ Nel corso ma assenti nel repository: ' + missCnt + '</span>'
+                        + '</div>';
+                    if (missCnt > 0 && missList.length > 0) {
+                        html += '<details class="mt-2"><summary style="cursor:pointer;"><strong>Mostra file nel corso non trovati nel repository (' + missCnt + ')</strong></summary>'
+                            + '<div class="table-responsive mt-1" style="max-height:220px; overflow-y:auto;">'
+                            + '<table class="table table-sm table-bordered mb-0" style="font-size:12px;">'
+                            + '<thead><tr><th>Sezione / Modulo</th><th>Attività</th><th>Percorso mancante nel repository</th></tr></thead><tbody>'
+                            + missList.map(function(item) {
+                                const loc = item.section_name + (item.subsection_name ? (' → ' + item.subsection_name) : '');
+                                return '<tr><td>' + escHtml(loc) + '</td><td>' + escHtml(item.name) + ' <span class="text-muted">[' + escHtml(item.modname) + ']</span></td><td><code>' + escHtml(item.ref) + '</code></td></tr>';
+                            }).join('')
+                            + '</tbody></table></div>'
+                            + (missCnt > missList.length ? ('<div class="small text-muted mt-1">Mostrati i primi ' + missList.length + ' di ' + missCnt + '.</div>') : '')
+                            + '</details>';
+                    }
+                    diffAuditBox.innerHTML = html;
+                    diffAuditBox.style.display = '';
+                };
+
                 if (!resp.ok) {
+                    if (diffAuditBox) diffAuditBox.style.display = 'none';
                     if (diffSummaryBanner) {
                         diffSummaryBanner.style.display = '';
                         diffSummaryBanner.className = 'alert alert-danger py-1 px-2 mb-2';
@@ -832,23 +865,32 @@ if ($saveddraft !== null):
                         alert(resp.error || 'Impossibile confrontare il corso con il repository.');
                     }
                 } else if (!resp.subjects || resp.subjects.length === 0) {
+                    renderDiffAudit(resp);
                     if (diffSummaryBanner) {
                         diffSummaryBanner.style.display = '';
-                        diffSummaryBanner.className = 'alert alert-success py-1 px-2 mb-2';
-                        diffSummaryBanner.textContent = '✓ Corso già allineato! Cartelle verificate: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' risorse già presenti).';
+                        diffSummaryBanner.className = (resp.missing_in_repo_count || 0) > 0 ? 'alert alert-warning py-1 px-2 mb-2' : 'alert alert-success py-1 px-2 mb-2';
+                        diffSummaryBanner.textContent = (resp.missing_in_repo_count || 0) > 0
+                            ? ('⚠ Nessun nuovo file nel repository, ma ' + resp.missing_in_repo_count + ' link del corso non risultano più nel repository.')
+                            : ('✓ Corso già allineato! Cartelle verificate: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' risorse già presenti).');
                     }
                 } else {
+                    renderDiffAudit(resp);
                     selectedPlan = [];
                     addInspectedStandardFolder({
-                        relpath: (resp.scanned_paths || [])[0] || '',
+                        relpath: '',
                         subjects: resp.subjects
                     });
                     const extraCnt = resp.new_extra_files_count || 0;
                     const newCnt = resp.new_activities_count || 0;
+                    const missCnt = resp.missing_in_repo_count || 0;
                     if (diffSummaryBanner) {
                         diffSummaryBanner.style.display = '';
                         diffSummaryBanner.className = 'alert alert-info py-1 px-2 mb-2';
-                        diffSummaryBanner.textContent = '⚡ Trovati ' + newCnt + ' nuovi elementi standard' + (extraCnt > 0 ? (' e ' + extraCnt + ' file extra da verificare') : '') + ' in: ' + (resp.scanned_paths || []).join(', ') + ' (' + (resp.skipped_existing_count || 0) + ' già presenti saltati).';
+                        diffSummaryBanner.textContent = '⚡ Trovati ' + newCnt + ' nuovi elementi standard'
+                            + (extraCnt > 0 ? (' e ' + extraCnt + ' file extra da verificare') : '')
+                            + (missCnt > 0 ? (' — ⚠ ' + missCnt + ' link del corso non più presenti nel repo') : '')
+                            + ' in: ' + (resp.scanned_paths || []).join(', ')
+                            + ' (' + (resp.skipped_existing_count || 0) + ' già presenti saltati).';
                     }
                 }
             } catch (err) {
@@ -1495,6 +1537,7 @@ if ($saveddraft !== null):
             targetCourseStructure = null;
             activeUpdateTarget = null;
             if (diffSummaryBanner) diffSummaryBanner.style.display = 'none';
+            if (diffAuditBox) diffAuditBox.style.display = 'none';
             updateTargetBackupBtn(cid);
             updateActiveTargetBanner();
             if (cid <= 0) {
@@ -2044,7 +2087,7 @@ if ($saveddraft !== null):
                         activities: (m.activities || []).map(function(a) {
                             return {
                                 type: a.type || 'pdf',
-                                modtype: a.modtype || (a.type === 'video' ? 'label' : (a.type === 'h5p' ? 'h5pactivity' : 'resource')),
+                                modtype: a.modtype || (a.type === 'video' ? 'label' : (a.type === 'h5p' ? 'h5pactivity' : (a.type === 'mappa' ? 'url' : 'resource'))),
                                 storage: a.storage || (a.type === 'h5p' ? 'embedded' : 'linked'),
                                 name: a.name,
                                 filename: a.filename,
@@ -2052,6 +2095,8 @@ if ($saveddraft !== null):
                                 dir_relpath: a.dir_relpath || '',
                                 partnum: a.partnum || '',
                                 hash: a.hash || '',
+                                position: a.position || '',
+                                before_cmid: a.before_cmid ? parseInt(a.before_cmid, 10) : 0,
                                 enabled: a.enabled !== undefined ? !!a.enabled : true
                             };
                         })

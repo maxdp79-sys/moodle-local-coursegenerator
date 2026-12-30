@@ -94,10 +94,13 @@ class local_coursegenerator_manager {
         }
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
         if ($ext === 'svg') {
-            // Keep SVG files if they contain "mappa" in their filename.
-            if (strpos($lower, 'mappa') !== false) {
+            // Keep SVG only if filename contains "mappa" or "map".
+            if (strpos($lower, 'mappa') !== false || strpos($lower, 'map') !== false) {
                 return false;
             }
+            return true;
+        }
+        if (in_array($ext, ['png', 'jpg', 'jpeg', 'gif', 'webp'], true)) {
             return true;
         }
         $ignoredexts = [
@@ -352,6 +355,7 @@ class local_coursegenerator_manager {
             'label' => 'Area di testo e media (HTML5 inline)',
             'resource' => 'File / Risorsa',
             'page' => 'Pagina Moodle',
+            'url' => 'URL / Mappa Interattiva',
             'folder' => 'Cartella',
             'h5pactivity' => 'Attività H5P',
             'pdfannotator' => 'PDF Annotator',
@@ -655,8 +659,8 @@ class local_coursegenerator_manager {
             return ['standard' => false, 'role' => 'extra_h5p'];
         }
 
-        if ($ext === 'svg' || $ext === 'png' || $ext === 'jpg' || $ext === 'jpeg') {
-            if (strpos($base, 'mappa') !== false) {
+        if ($ext === 'svg') {
+            if (strpos($lower, 'mappa') !== false || strpos($lower, 'map') !== false) {
                 return ['standard' => true, 'role' => 'mappa'];
             }
         }
@@ -1324,10 +1328,11 @@ class local_coursegenerator_manager {
                         'hash' => $fhash,
                     ];
                 } else if ($cls['role'] === 'mappa') {
-                    $mapname = ucwords(str_replace('_', ' ', pathinfo($file, PATHINFO_FILENAME)));
+                    $lowerfn = strtolower($file);
+                    $mapname = (strpos($lowerfn, 'mentale') !== false) ? 'Mappa Mentale' : ((strpos($lowerfn, 'concettuale') !== false) ? 'Mappa Concettuale' : ucwords(str_replace('_', ' ', pathinfo($file, PATHINFO_FILENAME))));
                     $buckets['mappa'][] = [
                         'type' => 'mappa',
-                        'modtype' => 'resource',
+                        'modtype' => isset($availablemods['url']) ? 'url' : 'resource',
                         'storage' => 'linked',
                         'name' => $mapname,
                         'filename' => $file,
@@ -1403,7 +1408,7 @@ class local_coursegenerator_manager {
             ];
         }
 
-        // Order inside folder: video -> dispensa -> slides -> other -> h5p (test) -> mappa (last).
+        // Order inside folder: video -> dispensa -> slides -> other -> h5p (test) -> mappa (always last).
         return array_merge(
             $buckets['video'],
             $buckets['dispensa'],
@@ -1685,7 +1690,7 @@ class local_coursegenerator_manager {
             }
         }
 
-        // Sort modules and activities cleanly (keeping folders grouped and maps after H5P tests).
+        // Sort modules and activities cleanly (keeping folders grouped and H5P tests last, maps after H5P).
         $typeprio = ['video' => 1, 'audio' => 1, 'dispensa' => 2, 'pdf' => 2, 'slides' => 3, 'other' => 5, 'h5p' => 8, 'mappa' => 9];
         $out = [];
         foreach ($subjects as $s) {
@@ -1906,6 +1911,33 @@ class local_coursegenerator_manager {
                 $cmfiles[$cmid]['hashes'][] = (string)$fr->contenthash;
             }
             $cmfiles[$cmid]['filenames'][] = (string)$fr->filename;
+        }
+
+        // Also index interactive SVG map mod_url activities pointing to /local/coursegenerator/mapview.php.
+        $mapurls = $DB->get_records_sql(
+            "SELECT cm.id AS cmid, u.externalurl
+               FROM {course_modules} cm
+               JOIN {modules} m ON m.id = cm.module AND m.name = 'url'
+               JOIN {url} u ON u.id = cm.instance
+              WHERE cm.course = ? AND cm.deletioninprogress = 0
+                AND u.externalurl LIKE '%/local/coursegenerator/mapview.php%'",
+            [$courseid]
+        );
+        foreach ($mapurls as $mu) {
+            $query = parse_url((string)$mu->externalurl, PHP_URL_QUERY);
+            if (!is_string($query) || $query === '') {
+                continue;
+            }
+            parse_str($query, $qparams);
+            $mref = ltrim(str_replace('\\', '/', trim((string)($qparams['ref'] ?? ''))), '/');
+            if ($mref !== '') {
+                $cmid = (int)$mu->cmid;
+                if (!isset($cmfiles[$cmid])) {
+                    $cmfiles[$cmid] = ['refs' => [], 'filenames' => [], 'hashes' => []];
+                }
+                $cmfiles[$cmid]['refs'][] = $mref;
+                $cmfiles[$cmid]['filenames'][] = basename($mref);
+            }
         }
 
         // Collect all non-subsection activities grouped by course_sections.id in section sequence order.
@@ -2593,64 +2625,135 @@ class local_coursegenerator_manager {
                         }
                     }
 
-                    // Collect content hashes scoped to the matched subsection (or matched top section if none).
+                    // Collect content hashes and position indexes scoped to the matched subsection.
                     $scopedhashes = [];
                     $scopeacts = $matchedsub !== null
                         ? ($matchedsub['activities'] ?? [])
                         : ($matchedsec !== null ? ($matchedsec['activities'] ?? []) : []);
+                    $subactbyref = [];
+                    $sublastidxbydir = [];
+                    $subactsordered = $matchedsub !== null ? array_values($matchedsub['activities'] ?? []) : [];
+                    foreach ($subactsordered as $sidx => $ea) {
+                        foreach (($ea['refs'] ?? []) as $er) {
+                            $ernorm = ltrim(str_replace('\\', '/', (string)$er), '/');
+                            if ($ernorm !== '') {
+                                $subactbyref[$ernorm] = $sidx;
+                                $erdir = trim(str_replace('\\', '/', dirname($ernorm)), '/');
+                                if ($erdir !== '' && $erdir !== '.') {
+                                    $sublastidxbydir[$erdir] = $sidx;
+                                }
+                            }
+                        }
+                    }
                     foreach ($scopeacts as $ea) {
                         foreach (($ea['hashes'] ?? []) as $eh) {
                             $scopedhashes[$eh] = true;
                         }
                     }
 
-                    $missingacts = [];
-                    foreach (($mod['activities'] ?? []) as $act) {
+                    $modactslist = array_values($mod['activities'] ?? []);
+                    $actexistsflags = [];
+                    $actmatchedidx = [];
+                    foreach ($modactslist as $k => $act) {
                         $r = ltrim(str_replace('\\', '/', (string)($act['relpath'] ?? '')), '/');
                         $h = (string)($act['hash'] ?? '');
                         $islinkable = ($act['storage'] ?? '') === 'linked' || in_array($act['type'] ?? '', ['video', 'dispensa', 'slides', 'mappa', 'pdf', 'audio'], true);
 
                         $exists = false;
+                        $matchedidx = -1;
                         if ($islinkable) {
                             // Linked resources: check if the exact repository reference is already linked in the course.
                             $exists = ($r !== '' && isset($refsmap[$r]));
+                            if ($exists && isset($subactbyref[$r])) {
+                                $matchedidx = $subactbyref[$r];
+                            }
                         } else {
                             // Embedded resources (e.g. H5P tests): check if content hash matches existing course items.
                             $exists = ($h !== '' && (isset($scopedhashes[$h]) || isset($hashes[$h])));
+                            if ($exists && $matchedsub !== null && $h !== '') {
+                                foreach ($subactsordered as $sidx => $ea) {
+                                    if (in_array($h, $ea['hashes'] ?? [], true)) {
+                                        $matchedidx = $sidx;
+                                        break;
+                                    }
+                                }
+                            }
                         }
 
                         if (!$exists && $matchedsub !== null) {
                             $actnamelow = $normstr($act['name'] ?? '');
                             $actfilelow = $normstr($act['filename'] ?? '');
-                            foreach ($matchedsub['activities'] as $ea) {
+                            foreach ($subactsordered as $sidx => $ea) {
                                 if (!empty($ea['refs'])) {
                                     continue;
                                 }
                                 if ($actnamelow !== '' && $normstr($ea['name']) === $actnamelow) {
                                     $exists = true;
+                                    $matchedidx = $sidx;
                                     break;
                                 }
                                 foreach ($ea['filenames'] ?? [] as $fn) {
                                     if ($actfilelow !== '' && $normstr($fn) === $actfilelow) {
                                         $exists = true;
+                                        $matchedidx = $sidx;
                                         break 2;
                                     }
                                 }
                             }
                         }
 
-                        if ($exists) {
+                        $actexistsflags[$k] = $exists;
+                        $actmatchedidx[$k] = $matchedidx;
+                    }
+
+                    $missingacts = [];
+                    foreach ($modactslist as $k => $act) {
+                        if ($actexistsflags[$k]) {
                             $skippedexisting++;
                         } else {
                             $act['enabled'] = true;
+                            // Preserve exact per-folder ordering when inserting into an existing subsection.
+                            if ($matchedsub !== null && !empty($subactsordered)) {
+                                $beforecmid = 0;
+                                $adir = trim(str_replace('\\', '/', (string)($act['dir_relpath'] ?? '')), '/');
+                                if ($adir === '' && !empty($act['relpath'])) {
+                                    $adir = trim(str_replace('\\', '/', dirname((string)$act['relpath'])), '/');
+                                }
+                                // 1) Prefer inserting immediately after the last existing item (and its trailing embedded H5P test) in the same part folder.
+                                if ($adir !== '' && isset($sublastidxbydir[$adir])) {
+                                    $afteridx = $sublastidxbydir[$adir] + 1;
+                                    while (isset($subactsordered[$afteridx]) && empty($subactsordered[$afteridx]['refs'])) {
+                                        $afteridx++;
+                                    }
+                                    if (isset($subactsordered[$afteridx])) {
+                                        $beforecmid = (int)$subactsordered[$afteridx]['cmid'];
+                                    }
+                                } else {
+                                    // 2) Otherwise scan forward for the next repo item that already exists in this subsection.
+                                    for ($j = $k + 1; $j < count($modactslist); $j++) {
+                                        if ($actmatchedidx[$j] >= 0 && isset($subactsordered[$actmatchedidx[$j]])) {
+                                            $beforecmid = (int)$subactsordered[$actmatchedidx[$j]]['cmid'];
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ($beforecmid > 0) {
+                                    $act['position'] = 'before';
+                                    $act['before_cmid'] = $beforecmid;
+                                } else {
+                                    $act['position'] = 'end';
+                                    $act['before_cmid'] = 0;
+                                }
+                            }
                             $missingacts[] = $act;
                             $newactscount++;
                         }
                     }
 
                     if (!empty($missingacts)) {
+                        $modtitle = $matchedsub !== null ? $matchedsub['name'] : $mod['title'];
                         $newmodules[] = [
-                            'title' => $mod['title'],
+                            'title' => $modtitle,
                             'relpath' => $mod['relpath'],
                             'modnum' => $mod['modnum'] ?? '',
                             'target_sectionnum' => $matchedsub ? (int)$matchedsub['sectionnum'] : -1,
@@ -2699,8 +2802,9 @@ class local_coursegenerator_manager {
                 }
 
                 if (!empty($newmodules) || !empty($newextras)) {
+                    $subjtitle = $matchedsec !== null ? $matchedsec['name'] : $subj['subject_name'];
                     $diffsubjects[] = [
-                        'subject_name' => $subj['subject_name'],
+                        'subject_name' => $subjtitle,
                         'relpath' => $subj['relpath'],
                         'fingerprint' => $subj['fingerprint'] ?? '',
                         'target_sectionnum' => $matchedsec ? (int)$matchedsec['sectionnum'] : -1,
@@ -2714,6 +2818,60 @@ class local_coursegenerator_manager {
             }
         }
 
+        $missinginrepo = [];
+        $missinginrepototal = 0;
+        $seenmissingref = [];
+        $isunderdedup = function(string $ref) use ($deduppaths): bool {
+            foreach ($deduppaths as $dp) {
+                $dpclean = trim($dp, '/');
+                if ($dpclean !== '' && strpos($ref, $dpclean . '/') === 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        $checkcourseact = function(array $ea, string $secname, string $subname) use (
+            $repopath, $isunderdedup, &$missinginrepo, &$missinginrepototal, &$seenmissingref
+        ): void {
+            foreach (($ea['refs'] ?? []) as $ref) {
+                $refclean = ltrim(str_replace('\\', '/', (string)$ref), '/');
+                if ($refclean === '' || !$isunderdedup($refclean)) {
+                    continue;
+                }
+                $key = ((int)($ea['cmid'] ?? 0)) . ':' . $refclean;
+                if (isset($seenmissingref[$key])) {
+                    continue;
+                }
+                $full = self::resolve_safe_path($repopath, $refclean);
+                if ($full === null || !is_file($full)) {
+                    $seenmissingref[$key] = true;
+                    $missinginrepototal++;
+                    if (count($missinginrepo) < 200) {
+                        $missinginrepo[] = [
+                            'cmid' => (int)($ea['cmid'] ?? 0),
+                            'name' => (string)($ea['name'] ?? ''),
+                            'modname' => (string)($ea['modname'] ?? ''),
+                            'section_name' => $secname,
+                            'subsection_name' => $subname,
+                            'ref' => $refclean,
+                        ];
+                    }
+                }
+            }
+        };
+        foreach ($sections as $sec) {
+            $secname = (string)($sec['name'] ?? '');
+            foreach (($sec['activities'] ?? []) as $ea) {
+                $checkcourseact($ea, $secname, '');
+            }
+            foreach (($sec['subsections'] ?? []) as $sub) {
+                $subname = (string)($sub['name'] ?? '');
+                foreach (($sub['activities'] ?? []) as $ea) {
+                    $checkcourseact($ea, $secname, $subname);
+                }
+            }
+        }
+
         return [
             'ok' => true,
             'scanned_paths' => $deduppaths,
@@ -2721,6 +2879,8 @@ class local_coursegenerator_manager {
             'new_activities_count' => $newactscount,
             'new_extra_files_count' => $newextracount,
             'skipped_existing_count' => $skippedexisting,
+            'missing_in_repo_count' => $missinginrepototal,
+            'missing_in_repo' => $missinginrepo,
         ];
     }
 
@@ -3307,6 +3467,10 @@ class local_coursegenerator_manager {
                 self::create_page_activity($course, $sectionnum, $moduleid, $name, $filename, $relpath, $fullpath, $repoid, $preferlink, $beforemod);
                 break;
 
+            case 'url':
+                self::create_map_url_activity($course, $sectionnum, $moduleid, $name, $relpath, $beforemod);
+                break;
+
             case 'folder':
                 self::create_folder_activity($course, $sectionnum, $moduleid, $name, $filename, $relpath, $fullpath, $repoid, $preferlink, $beforemod);
                 break;
@@ -3435,6 +3599,38 @@ class local_coursegenerator_manager {
         $moduleinfo->printintro = 1;
         $moduleinfo->showtype = 1;
         $moduleinfo->files = $draftitemid;
+
+        add_moduleinfo($moduleinfo, $course);
+    }
+
+    /**
+     * Create a mod_url pointing to the interactive SVG map viewer (preserves data-anchor, dispensa link & RAG lookup).
+     */
+    private static function create_map_url_activity(
+        stdClass $course,
+        int $sectionnum,
+        int $moduleid,
+        string $name,
+        string $relpath,
+        ?int $beforemod = null
+    ): void {
+        $viewerurl = new moodle_url('/local/coursegenerator/mapview.php', [
+            'courseid' => (int)$course->id,
+            'ref' => ltrim(str_replace('\\', '/', $relpath), '/'),
+        ]);
+
+        $moduleinfo = new stdClass();
+        $moduleinfo->modulename = 'url';
+        $moduleinfo->module = $moduleid;
+        $moduleinfo->section = $sectionnum;
+        $moduleinfo->beforemod = $beforemod;
+        $moduleinfo->visible = 1;
+        $moduleinfo->name = $name;
+        $moduleinfo->intro = '';
+        $moduleinfo->introformat = FORMAT_HTML;
+        $moduleinfo->externalurl = $viewerurl->out(false);
+        $moduleinfo->display = RESOURCELIB_DISPLAY_OPEN;
+        $moduleinfo->printintro = 0;
 
         add_moduleinfo($moduleinfo, $course);
     }

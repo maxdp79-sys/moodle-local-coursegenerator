@@ -89,5 +89,12 @@ function xmldb_local_coursegenerator_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026121901, 'local', 'coursegenerator');
     }
 
+    if ($oldversion < 2026123002) {
+        require_once(__DIR__ . '/../classes/manager.php');
+        // Purge scan cache so updated directory fingerprints and strict map/svg filters take effect immediately.
+        local_coursegenerator_manager::purge_storage_and_jobs(true, false, false);
+        upgrade_plugin_savepoint(true, 2026123002, 'local', 'coursegenerator');
+    }
+
     return true;
 }

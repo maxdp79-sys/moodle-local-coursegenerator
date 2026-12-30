@@ -137,6 +137,20 @@ if ($hassiteconfig) {
             get_string('llm_apikey_desc', 'local_coursegenerator'),
             ''
         ));
+
+        $settings->add(new admin_setting_heading(
+            'local_coursegenerator/maps_heading',
+            get_string('maps_heading', 'local_coursegenerator'),
+            get_string('maps_heading_desc', 'local_coursegenerator')
+        ));
+
+        $settings->add(new admin_setting_configtext(
+            'local_coursegenerator/rag_endpoint',
+            get_string('rag_endpoint', 'local_coursegenerator'),
+            get_string('rag_endpoint_desc', 'local_coursegenerator'),
+            '',
+            PARAM_RAW_TRIMMED
+        ));
     }
 
     $ADMIN->add('localplugins', $settings);
